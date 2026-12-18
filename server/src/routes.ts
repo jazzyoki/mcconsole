@@ -477,6 +477,12 @@ function protectedRoutes(app: FastifyInstance, deps: { auth: Auth; store: Server
   });
 
   // ---------- access lists ----------
+  // The players tab needs only the operators: fetched on their own, a failing ban list can't hide them.
+  app.get<{ Params: { id: string } }>('/api/servers/:id/operators', async (req) => {
+    const operators = await conn(req).call('minecraft:operators');
+    return replyList(unwrap(operators, 'operators'), 'operator list', parseOperator);
+  });
+
   app.get<{ Params: { id: string } }>('/api/servers/:id/access', async (req) => {
     const c = conn(req);
     const [allowlist, operators, bans, ipBans] = await Promise.all([

@@ -1,8 +1,9 @@
 import { useState, type CSSProperties } from 'react';
-import type { AccessLists, OnlinePlayer, ServerSummary } from '@mcconsole/shared';
+import type { OnlinePlayer, Operator, ServerSummary } from '@mcconsole/shared';
 import { api, errorText } from '../api';
 import { avatarColor, since } from '../format';
 import { useNow } from '../live';
+import { isOperator } from '../players';
 import { useToast } from '../toast';
 import { useLoad } from '../useLoad';
 
@@ -11,9 +12,12 @@ export default function PlayersTab({ server, onMessageAll }: { server: ServerSum
   const notify = useToast();
   const [query, setQuery] = useState('');
   const [busy, setBusy] = useState(false);
-  const access = useLoad<AccessLists>(server.msmp.connected ? `/servers/${server.id}/access` : null);
-  const ops = new Set((access.data?.operators ?? []).map((o) => (o.player.id ?? o.player.name ?? '').toLowerCase()));
-  const isOp = (p: OnlinePlayer) => ops.has((p.id ?? '').toLowerCase()) || ops.has(p.name.toLowerCase());
+  // Without the operator list, roles are unknown: showing everyone as "Player" would be wrong for operators.
+  const operators = useLoad<Operator[]>(server.msmp.connected ? `/servers/${server.id}/operators` : null);
+  const role = (p: OnlinePlayer) => {
+    if (!operators.data) return <span className="muted" title={operators.error ? "The operator list couldn't be loaded" : 'Loading the operator list…'}>Unknown</span>;
+    return isOperator(p, operators.data) ? <span className="badge" style={{ '--c': 'var(--green)' } as CSSProperties}>Operator</span> : <span className="muted">Player</span>;
+  };
 
   const players = server.players.filter((p) => p.name.toLowerCase().includes(query.trim().toLowerCase()));
 
@@ -22,7 +26,6 @@ export default function PlayersTab({ server, onMessageAll }: { server: ServerSum
     try {
       await fn();
       notify(done);
-      access.reload();
     } catch (err) {
       notify(errorText(err), 'error');
     } finally {
@@ -60,6 +63,14 @@ export default function PlayersTab({ server, onMessageAll }: { server: ServerSum
           Kick all
         </button>
       </div>
+      {operators.error && server.players.length > 0 && (
+        <div className="alert error" role="alert" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <span style={{ flex: 1 }}>Couldn't load the operator list, so roles show as unknown. {operators.error}</span>
+          <button type="button" className="btn" disabled={operators.loading} onClick={operators.reload}>
+            {operators.loading ? 'Retrying…' : 'Retry'}
+          </button>
+        </div>
+      )}
       {server.players.length === 0 ? (
         <p className="empty">Nobody is online.</p>
       ) : (
@@ -98,7 +109,7 @@ export default function PlayersTab({ server, onMessageAll }: { server: ServerSum
                   <td className="mono muted" style={{ fontSize: 12 }}>
                     {p.id ?? '–'}
                   </td>
-                  <td>{isOp(p) ? <span className="badge" style={{ '--c': 'var(--green)' } as CSSProperties}>Operator</span> : <span className="muted">Player</span>}</td>
+                  <td>{role(p)}</td>
                   <td className="mono" style={{ fontSize: 12 }}>
                     {p.joinedAt ? since(p.joinedAt, now) : '–'}
                   </td>

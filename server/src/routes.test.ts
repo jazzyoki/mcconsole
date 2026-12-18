@@ -9,7 +9,7 @@ import { buildApp } from './app.js';
 import { Auth, SESSION_COOKIE } from './auth.js';
 import { Manager } from './manager.js';
 import { ServerStore } from './store.js';
-import { SECRET, fakeMsmp } from './testing/fakes.js';
+import { SECRET, fakeMsmp, result, vanillaMsmp, waitFor } from './testing/fakes.js';
 
 const PASSWORD = 'test-password-123';
 
@@ -185,6 +185,41 @@ describe('Request validation', () => {
     } finally {
       manager.stopAll();
       await app.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Operators', () => {
+  it('are listed on their own, so a failing access list does not hide them', async () => {
+    const operator = { player: { id: 'u-1', name: 'Steve' }, permissionLevel: 4, bypassesPlayerLimit: false };
+    const fake = await fakeMsmp((req, ws) => {
+      if (req.method === 'minecraft:operators') result(ws, req.id, [operator]);
+      else if (req.method === 'minecraft:bans') ws.send(JSON.stringify({ jsonrpc: '2.0', id: req.id, error: { code: -32603, message: 'Internal error' } }));
+      else vanillaMsmp(req, ws);
+    });
+    const { app, dir, manager } = await testApp();
+    try {
+      const cookie = await login(app);
+      const added = await app.inject({
+        method: 'POST',
+        url: '/api/servers',
+        headers: { cookie, 'x-mcconsole': '1' },
+        payload: { name: 'Test', host: '127.0.0.1', msmpPort: fake.port, msmpSecret: SECRET, msmpTls: false, msmpTlsInsecure: false, rconEnabled: false, rconPort: 25575 },
+      });
+      assert.equal(added.statusCode, 201);
+      const id = (added.json() as { id: string }).id;
+      await waitFor(() => manager.get(id).summary.msmp.connected, 3000, 'MSMP connection');
+
+      const operators = await app.inject({ url: `/api/servers/${id}/operators`, headers: { cookie } });
+      assert.equal(operators.statusCode, 200);
+      assert.deepEqual(operators.json(), [operator]);
+      assert.equal((await app.inject({ url: `/api/servers/${id}/access`, headers: { cookie } })).statusCode, 502);
+      assert.equal((await app.inject({ url: `/api/servers/${id}/operators` })).statusCode, 401);
+    } finally {
+      manager.stopAll();
+      await app.close();
+      await fake.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });
