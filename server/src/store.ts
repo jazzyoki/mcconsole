@@ -13,7 +13,8 @@ export interface StoredServer {
   id: string;
   name: string;
   host: string;
-  msmp: { port: number; secret: string; tls: boolean; tlsInsecure: boolean };
+  /** fingerprint: the pinned certificate (SHA-256, "AB:CD:…"); missing in configs saved before pinning existed. */
+  msmp: { port: number; secret: string; tls: boolean; tlsInsecure: boolean; fingerprint?: string | null };
   rcon: { enabled: boolean; port: number; password: string };
   createdAt: string;
 }
@@ -28,6 +29,7 @@ export function toView(s: StoredServer): ServerConfigView {
     msmpPort: s.msmp.port,
     msmpTls: s.msmp.tls,
     msmpTlsInsecure: s.msmp.tlsInsecure,
+    msmpTlsFingerprint: s.msmp.fingerprint ?? null,
     hasMsmpSecret: s.msmp.secret.length > 0,
     rconEnabled: s.rcon.enabled,
     rconPort: s.rcon.port,
@@ -42,15 +44,30 @@ function port(value: unknown, field: string): number {
   return value;
 }
 
-/** True if the new TLS settings protect the connection less than the old ones. */
-function weakerTls(before: StoredServer['msmp'], tls: boolean, tlsInsecure: boolean): boolean {
-  if (before.tls && !tls) return true;
-  return before.tls && tls && !before.tlsInsecure && tlsInsecure;
+/** A certificate fingerprint as Node reports it ("AB:CD:…", 32 bytes), from any common spelling; null if empty. */
+export function normalizeFingerprint(value: string): string | null {
+  const hex = value.replace(/^sha-?256\s*(fingerprint)?\s*[:=]?\s*/i, '').replace(/[\s:]/g, '').toUpperCase();
+  if (!hex) return null;
+  if (!/^[0-9A-F]{64}$/.test(hex)) throw new HttpError(400, 'The certificate fingerprint must be a SHA-256 fingerprint (64 hex digits)');
+  return hex.match(/../g)!.join(':');
+}
+
+/** Whom the MSMP connection trusts: nobody checks (plain), anything (insecure), one certificate, or the system CAs. */
+function trust(m: { tls: boolean; tlsInsecure: boolean; fingerprint?: string | null }): string {
+  if (!m.tls) return 'plain';
+  if (m.fingerprint) return `pin:${m.fingerprint}`;
+  return m.tlsInsecure ? 'insecure' : 'verify';
+}
+
+/** True if a saved secret may go out under the new trust setting: the same one, or a stricter one. */
+function trustKept(before: string, after: string): boolean {
+  return before === after || before === 'plain' || (before === 'insecure' && after !== 'plain');
 }
 
 /**
  * Validates input and merges it over an existing config. An empty secret field keeps the saved secret, but only
- * while it would still go to the same place: same host and port, and (for MSMP) TLS no weaker than before.
+ * while it would still go to the same place: same host and port, and (for MSMP) the same or a stricter TLS check:
+ * moving from checked certificates to a pinned one, or from one pinned certificate to another, needs the secret.
  * Otherwise the saved secret is not reused, so an edit can't redirect credentials the UI never shows.
  */
 export function buildConfig(input: Partial<ServerConfigInput>, existing?: StoredServer): StoredServer {
@@ -63,14 +80,16 @@ export function buildConfig(input: Partial<ServerConfigInput>, existing?: Stored
   if (host.startsWith('[')) host = host.slice(1, -1); // IPv6 is stored without brackets
   const msmpPort = port(raw.msmpPort, 'MSMP port');
   const tls = bool(raw.msmpTls, 'MSMP TLS', true);
-  const tlsInsecure = bool(raw.msmpTlsInsecure, '"Accept any certificate"', false);
+  const fingerprint = tls ? normalizeFingerprint(text(raw.msmpTlsFingerprint, 'The certificate fingerprint', 200)) : null;
+  // A pinned certificate is a check of its own: "accept any certificate" doesn't apply then.
+  const tlsInsecure = bool(raw.msmpTlsInsecure, '"Skip certificate check"', false) && tls && !fingerprint;
   const rconEnabled = bool(raw.rconEnabled, 'RCON enabled', false);
   const rconPort = port(raw.rconPort ?? 25575, 'RCON port');
   const secretInput = text(raw.msmpSecret, 'The MSMP secret', 256);
   const passwordInput = text(raw.rconPassword, 'The RCON password', 1024);
 
   const sameHost = !!existing && existing.host.toLowerCase() === host.toLowerCase();
-  const msmpBound = sameHost && existing.msmp.port === msmpPort && !weakerTls(existing.msmp, tls, tlsInsecure);
+  const msmpBound = sameHost && existing.msmp.port === msmpPort && trustKept(trust(existing.msmp), trust({ tls, tlsInsecure, fingerprint }));
   const rconBound = sameHost && existing.rcon.port === rconPort;
 
   let secret = secretInput.trim();
@@ -97,7 +116,7 @@ export function buildConfig(input: Partial<ServerConfigInput>, existing?: Stored
     id: existing?.id ?? randomUUID(),
     name,
     host,
-    msmp: { port: msmpPort, secret, tls, tlsInsecure },
+    msmp: { port: msmpPort, secret, tls, tlsInsecure, fingerprint },
     rcon: { enabled: rconEnabled, port: rconPort, password },
     createdAt: existing?.createdAt ?? new Date().toISOString(),
   };

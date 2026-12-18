@@ -1,6 +1,12 @@
 // Test doubles for Minecraft's RCON and MSMP endpoints. Their wire handling is written independently of the
 // clients in src/, so a framing mistake shared by both sides can't make the tests pass.
+import { execFileSync } from 'node:child_process';
+import { X509Certificate } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import https from 'node:https';
 import net from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 
 export const SECRET = 'a'.repeat(40);
@@ -147,16 +153,54 @@ export interface FakeMsmp {
   /** The most recent client connection. */
   socket: () => WebSocket | null;
   connections: () => number;
+  /** Upgrade requests received (each one carries the client's secret). */
+  requests: () => number;
   close: () => Promise<void>;
 }
 
-export async function fakeMsmp(handler: MsmpHandler = vanillaMsmp, secret = SECRET): Promise<FakeMsmp> {
-  const wss = new WebSocketServer({
-    port: 0,
-    host: '127.0.0.1',
-    verifyClient: (info, cb) => cb(info.req.headers.authorization === `Bearer ${secret}`, 401, 'Unauthorized'),
-  });
-  await new Promise((resolve) => wss.once('listening', resolve));
+export interface TestCertificate {
+  key: string;
+  cert: string;
+  /** SHA-256 fingerprint as Node reports it ("AB:CD:…"). */
+  fingerprint: string;
+}
+
+/** A fresh self-signed certificate made with openssl, or null when openssl isn't available. */
+export function selfSignedCertificate(): TestCertificate | null {
+  const dir = mkdtempSync(path.join(tmpdir(), 'mcc-cert-'));
+  try {
+    const key = path.join(dir, 'key.pem');
+    const cert = path.join(dir, 'cert.pem');
+    execFileSync(
+      'openssl',
+      ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-keyout', key, '-out', cert, '-days', '2', '-subj', '/CN=mcconsole-test'],
+      { stdio: 'ignore' },
+    );
+    const pem = readFileSync(cert, 'utf8');
+    return { key: readFileSync(key, 'utf8'), cert: pem, fingerprint: new X509Certificate(pem).fingerprint256 };
+  } catch {
+    return null;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export async function fakeMsmp(handler: MsmpHandler = vanillaMsmp, secret = SECRET, tls?: TestCertificate): Promise<FakeMsmp> {
+  let requests = 0;
+  const verifyClient = (info: { req: { headers: Record<string, unknown> } }, cb: (ok: boolean, code?: number, message?: string) => void) => {
+    requests++;
+    cb(info.req.headers.authorization === `Bearer ${secret}`, 401, 'Unauthorized');
+  };
+  let server: https.Server | undefined;
+  let wss: WebSocketServer;
+  if (tls) {
+    server = https.createServer({ key: tls.key, cert: tls.cert });
+    wss = new WebSocketServer({ server, verifyClient });
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+  } else {
+    wss = new WebSocketServer({ port: 0, host: '127.0.0.1', verifyClient });
+    await new Promise((resolve) => wss.once('listening', resolve));
+  }
   let current: WebSocket | null = null;
   let connections = 0;
   wss.on('connection', (ws) => {
@@ -168,13 +212,14 @@ export async function fakeMsmp(handler: MsmpHandler = vanillaMsmp, secret = SECR
     });
   });
   return {
-    port: (wss.address() as net.AddressInfo).port,
+    port: ((server ?? wss).address() as net.AddressInfo).port,
     socket: () => current,
     connections: () => connections,
+    requests: () => requests,
     close: () =>
       new Promise((resolve) => {
         for (const c of wss.clients) c.terminate();
-        wss.close(() => resolve());
+        wss.close(() => (server ? server.close(() => resolve()) : resolve()));
       }),
   };
 }

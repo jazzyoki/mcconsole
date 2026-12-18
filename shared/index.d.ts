@@ -68,7 +68,10 @@ export interface ServerConfigInput {
   msmpPort: number;
   msmpSecret?: string;
   msmpTls: boolean;
+  /** Accept any certificate (no check at all). Ignored when a fingerprint is set. */
   msmpTlsInsecure: boolean;
+  /** SHA-256 fingerprint of the one certificate to trust (for self-signed certificates). Empty for none. */
+  msmpTlsFingerprint?: string;
   rconEnabled: boolean;
   rconPort: number;
   rconPassword?: string;
@@ -82,6 +85,7 @@ export interface ServerConfigView {
   msmpPort: number;
   msmpTls: boolean;
   msmpTlsInsecure: boolean;
+  msmpTlsFingerprint: string | null;
   hasMsmpSecret: boolean;
   rconEnabled: boolean;
   rconPort: number;
@@ -97,6 +101,8 @@ export interface ConnectionTestResult {
     maxPlayers?: number;
     started?: boolean;
     error?: string;
+    /** Set when TLS failed because the certificate isn't trusted: its fingerprint, to check and trust it. */
+    certificate?: { fingerprint: string; problem: string };
   };
   rcon: {
     ok: boolean;

@@ -330,7 +330,14 @@ function protectedRoutes(app: FastifyInstance, deps: { auth: Auth; store: Server
     const safe = (err: unknown) => redact(cleanText(errorMessage(err)), [cfg.msmp.secret, cfg.rcon.password]);
     const result: ConnectionTestResult = { msmp: { ok: false }, rcon: { ok: false, skipped: !cfg.rcon.enabled } };
 
-    const msmp = new MsmpClient({ host: cfg.host, port: cfg.msmp.port, secret: cfg.msmp.secret, tls: cfg.msmp.tls, tlsInsecure: cfg.msmp.tlsInsecure });
+    const msmp = new MsmpClient({
+      host: cfg.host,
+      port: cfg.msmp.port,
+      secret: cfg.msmp.secret,
+      tls: cfg.msmp.tls,
+      tlsInsecure: cfg.msmp.tlsInsecure,
+      tlsFingerprint: cfg.msmp.fingerprint ?? null,
+    });
     try {
       await msmp.connect();
       const t0 = performance.now();
@@ -349,6 +356,7 @@ function protectedRoutes(app: FastifyInstance, deps: { auth: Auth; store: Server
       result.msmp.ok = true;
     } catch (err) {
       result.msmp.error = safe(err);
+      if (err instanceof MsmpError && err.certificate) result.msmp.certificate = err.certificate;
     } finally {
       msmp.close();
     }

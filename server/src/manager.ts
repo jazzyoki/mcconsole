@@ -168,6 +168,7 @@ class ServerConnection {
       secret: this.cfg.msmp.secret,
       tls: this.cfg.msmp.tls,
       tlsInsecure: this.cfg.msmp.tlsInsecure,
+      tlsFingerprint: this.cfg.msmp.fingerprint ?? null,
       callTimeoutMs: this.manager.options.msmpCallTimeoutMs,
     });
     this.msmp = client;

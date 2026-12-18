@@ -32,7 +32,8 @@ export default function ServerDialog({ existing, onClose, onSaved, onDeleted }: 
     msmpPort: existing?.msmpPort ?? 25585,
     msmpSecret: '',
     msmpTls: existing?.msmpTls ?? false,
-    msmpTlsInsecure: existing?.msmpTlsInsecure ?? true,
+    msmpTlsInsecure: existing?.msmpTlsInsecure ?? false,
+    msmpTlsFingerprint: existing?.msmpTlsFingerprint ?? '',
     rconEnabled: existing?.rconEnabled ?? true,
     rconPort: existing?.rconPort ?? 25575,
     rconPassword: '',
@@ -97,10 +98,14 @@ export default function ServerDialog({ existing, onClose, onSaved, onDeleted }: 
   };
 
   const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(form.host.trim());
-  // The backend reuses a saved secret only while host, port (and for MSMP, TLS) stay the same.
+  const pinned = form.msmpTls && !!form.msmpTlsFingerprint?.trim();
+  // The backend reuses a saved secret only while host and port stay the same and the TLS check is the same or
+  // stricter (see trustKept in server/src/store.ts).
   const msmpMoved =
-    editing && (form.host.trim().toLowerCase() !== existing.host.toLowerCase() || Number(form.msmpPort) !== existing.msmpPort ||
-      (existing.msmpTls && !form.msmpTls) || (existing.msmpTls && form.msmpTls && !existing.msmpTlsInsecure && form.msmpTlsInsecure));
+    editing &&
+    (form.host.trim().toLowerCase() !== existing.host.toLowerCase() ||
+      Number(form.msmpPort) !== existing.msmpPort ||
+      !trustKept(trustOf(existing.msmpTls, existing.msmpTlsInsecure, existing.msmpTlsFingerprint), trustOf(form.msmpTls, form.msmpTlsInsecure, form.msmpTlsFingerprint)));
   const rconMoved = editing && (form.host.trim().toLowerCase() !== existing.host.toLowerCase() || Number(form.rconPort) !== existing.rconPort);
   const secretPlaceholder =
     editing && existing.hasMsmpSecret ? (msmpMoved ? 'Enter the secret again for the new address' : 'Leave empty to keep the saved secret') : '40 letters and digits';
@@ -174,13 +179,33 @@ export default function ServerDialog({ existing, onClose, onSaved, onDeleted }: 
           <input type="checkbox" className="sw" checked={form.msmpTls} onChange={(e) => set('msmpTls', e.target.checked)} />
         </label>
         {form.msmpTls && (
-          <label className="toggle-row">
-            <span>
-              Accept self-signed certificate
-              <small>MSMP keystores are usually self-signed</small>
-            </span>
-            <input type="checkbox" className="sw" checked={form.msmpTlsInsecure} onChange={(e) => set('msmpTlsInsecure', e.target.checked)} />
-          </label>
+          <>
+            <div>
+              <label className="lbl" htmlFor="fingerprint">
+                Trusted certificate <span className="key">SHA-256 fingerprint</span>
+              </label>
+              <input
+                id="fingerprint"
+                className="in mono"
+                autoComplete="off"
+                spellCheck={false}
+                value={form.msmpTlsFingerprint}
+                placeholder="AB:CD:EF:… (for a self-signed certificate)"
+                onChange={(e) => set('msmpTlsFingerprint', e.target.value)}
+                style={{ fontSize: 12 }}
+              />
+              <div className="hint">
+                MSMP certificates are usually self-signed. MC Console then trusts exactly the certificate with this fingerprint. Leave it empty if a CA this machine trusts signed the certificate. <em>Test connection</em> shows the server's fingerprint.
+              </div>
+            </div>
+            <label className="toggle-row">
+              <span>
+                Skip the certificate check
+                <small>Not recommended: MC Console then sends the MSMP secret to any server that answers at this address.</small>
+              </span>
+              <input type="checkbox" className="sw" checked={form.msmpTlsInsecure && !pinned} disabled={pinned} onChange={(e) => set('msmpTlsInsecure', e.target.checked)} />
+            </label>
+          </>
         )}
 
         <div className="subcard">
@@ -219,7 +244,7 @@ export default function ServerDialog({ existing, onClose, onSaved, onDeleted }: 
           )}
         </div>
 
-        {test && <TestResult result={test} />}
+        {test && <TestResult result={test} onTrust={(fingerprint) => set('msmpTlsFingerprint', fingerprint)} />}
         {error && (
           <div className="alert error" role="alert">
             {error}
@@ -271,8 +296,21 @@ export default function ServerDialog({ existing, onClose, onSaved, onDeleted }: 
   );
 }
 
-function TestResult({ result }: { result: ConnectionTestResult }) {
+/** The TLS trust setting, as the backend compares it. */
+function trustOf(tls: boolean, insecure: boolean, fingerprint: string | null | undefined): string {
+  const pin = (fingerprint ?? '').replace(/[\s:]/g, '').toUpperCase();
+  if (!tls) return 'plain';
+  if (pin) return `pin:${pin}`;
+  return insecure ? 'insecure' : 'verify';
+}
+
+function trustKept(before: string, after: string): boolean {
+  return before === after || before === 'plain' || (before === 'insecure' && after !== 'plain');
+}
+
+function TestResult({ result, onTrust }: { result: ConnectionTestResult; onTrust: (fingerprint: string) => void }) {
   const ok = result.msmp.ok && (result.rcon.ok || result.rcon.skipped);
+  const cert = result.msmp.certificate;
   return (
     <div role="status" className={`alert ${ok ? 'ok' : 'error'}`} style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
       {ok && <CheckIcon />}
@@ -283,6 +321,16 @@ function TestResult({ result }: { result: ConnectionTestResult }) {
             ? `connected in ${result.msmp.pingMs} ms · ${result.msmp.version ?? 'unknown version'} · ${result.msmp.players ?? 0}${result.msmp.maxPlayers ? ` / ${result.msmp.maxPlayers}` : ''} players`
             : result.msmp.error}
         </div>
+        {cert && (
+          <div>
+            Certificate fingerprint (SHA-256):
+            <div className="mono" style={{ fontSize: 12, wordBreak: 'break-all', margin: '4px 0' }}>{cert.fingerprint}</div>
+            Compare it with the server's certificate (see the README) before you trust it.{' '}
+            <button type="button" className="btn" onClick={() => onTrust(cert.fingerprint)}>
+              Trust this certificate
+            </button>
+          </div>
+        )}
         <div>
           <strong>RCON:</strong> {result.rcon.skipped ? 'off' : result.rcon.ok ? `connected in ${result.rcon.pingMs} ms` : result.rcon.error}
         </div>

@@ -1,6 +1,8 @@
 // Client for the Minecraft Server Management Protocol (MSMP): JSON-RPC 2.0 over WebSocket,
 // built into Minecraft Java Edition 1.21.9+. Auth is a Bearer token (management-server-secret).
 import { EventEmitter } from 'node:events';
+import net from 'node:net';
+import tls from 'node:tls';
 import WebSocket from 'ws';
 import { cleanText } from './errors.js';
 
@@ -9,17 +11,26 @@ export interface MsmpOptions {
   port: number;
   secret: string;
   tls: boolean;
-  /** Accept self-signed TLS certificates (MSMP keystores are usually self-signed). */
+  /** Accept any certificate: no check at all. Prefer `tlsFingerprint` for self-signed certificates. */
   tlsInsecure: boolean;
+  /** Trust exactly the certificate with this SHA-256 fingerprint ("AB:CD:…"), e.g. a self-signed one. */
+  tlsFingerprint?: string | null;
   connectTimeoutMs?: number;
   callTimeoutMs?: number;
+}
+
+/** An untrusted certificate: its fingerprint (to check and pin it) and what was wrong with it. */
+export interface CertificateProblem {
+  fingerprint: string;
+  problem: string;
 }
 
 export class MsmpError extends Error {
   constructor(
     message: string,
-    public readonly kind: 'auth' | 'network' | 'timeout' | 'rpc' | 'closed' | 'protocol',
+    public readonly kind: 'auth' | 'network' | 'timeout' | 'rpc' | 'closed' | 'protocol' | 'tls',
     public readonly code?: number,
+    public readonly certificate?: CertificateProblem,
   ) {
     super(message);
   }
@@ -61,8 +72,9 @@ export class MsmpClient extends EventEmitter {
       const ws = new WebSocket(this.url, {
         headers: { Authorization: `Bearer ${this.opts.secret}` },
         handshakeTimeout: this.opts.connectTimeoutMs ?? 8000,
-        rejectUnauthorized: !this.opts.tlsInsecure,
         perMessageDeflate: false,
+        // TLS is set up here, so the certificate is checked before the request with the secret is sent.
+        ...(this.opts.tls ? { createConnection: this.tlsConnect as unknown as typeof net.createConnection } : {}),
       });
       this.ws = ws;
       let opened = false;
@@ -92,6 +104,46 @@ export class MsmpClient extends EventEmitter {
       });
     });
   }
+
+  /**
+   * Opens the TLS connection for ws and hands it over only once the certificate is trusted: it has the pinned
+   * fingerprint, or (without a pin) the system CAs vouch for it, or every certificate is accepted (tlsInsecure).
+   * Node waits for the callback before it writes the HTTP upgrade request, which carries the bearer secret.
+   */
+  private tlsConnect = (options: tls.ConnectionOptions & { path?: unknown }, done: (err: Error | null, socket?: net.Socket) => void): undefined => {
+    const host = options.host ?? this.opts.host;
+    let finished = false;
+    const finish = (err: Error | null, socket?: net.Socket) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      done(err, socket);
+    };
+    const socket = tls.connect({ ...options, path: undefined, servername: net.isIP(host) ? '' : host, rejectUnauthorized: false });
+    const timer = setTimeout(() => {
+      socket.destroy();
+      finish(new MsmpError('Connection timed out', 'timeout'));
+    }, this.opts.connectTimeoutMs ?? 8000);
+    socket.on('error', (err) => finish(err)); // after the hand-over, the HTTP request reports socket errors
+    socket.once('secureConnect', () => {
+      const fingerprint = socket.getPeerCertificate()?.fingerprint256 ?? '';
+      const refuse = (message: string, problem: string) => {
+        socket.destroy();
+        finish(new MsmpError(message, 'tls', undefined, { fingerprint, problem }));
+      };
+      const pin = this.opts.tlsFingerprint;
+      if (pin) {
+        if (fingerprint === pin) finish(null, socket);
+        else refuse("The server's certificate is not the trusted one (its fingerprint differs)", 'a different certificate than the trusted one');
+      } else if (socket.authorized || this.opts.tlsInsecure) {
+        finish(null, socket);
+      } else {
+        const problem = String(socket.authorizationError ?? 'not trusted');
+        refuse(`The server's certificate is not trusted (${problem}). Check its fingerprint and trust it`, problem);
+      }
+    });
+    return undefined;
+  };
 
   close(): void {
     this.closedByUser = true;
@@ -217,7 +269,7 @@ function classifyConnectError(err: Error): MsmpError {
   if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return new MsmpError('Host not found', 'network');
   if (code === 'EHOSTUNREACH' || code === 'ENETUNREACH') return new MsmpError('Host unreachable', 'network');
   if (/certificate|self[- ]signed|SSL|TLS|EPROTO/i.test(msg) || code === 'EPROTO') {
-    return new MsmpError(`TLS error: ${msg}. Try "accept self-signed certificate", or match the TLS setting on the server`, 'network');
+    return new MsmpError(`TLS handshake failed (${msg}). Check that "Use TLS" matches management-server-tls-enabled`, 'network');
   }
   return new MsmpError(msg, 'network');
 }

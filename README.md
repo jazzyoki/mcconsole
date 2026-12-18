@@ -128,7 +128,15 @@ ss -tlnp | grep -E ':(25585|25575)\b'
 keytool -genkeypair -alias mcconsole -keyalg RSA -keysize 2048 -storetype PKCS12 -keystore management.p12 -validity 3650
 ```
 
-Then set `management-server-tls-enabled=true`, `management-server-tls-keystore=management.p12` and `management-server-tls-keystore-password=…`. In MC Console, turn on **Use TLS** and **Accept self-signed certificate**.
+Then set `management-server-tls-enabled=true`, `management-server-tls-keystore=management.p12` and `management-server-tls-keystore-password=…`.
+
+The certificate is self-signed, so MC Console has to be told which certificate to trust. Show its SHA-256 fingerprint on the server:
+
+```sh
+keytool -list -v -keystore management.p12 | grep SHA256
+```
+
+In MC Console, turn on **Use TLS** and click **Test connection**. The test shows the fingerprint of the certificate it got. If it matches the one from `keytool`, click **Trust this certificate** (or paste the fingerprint into **Trusted certificate**). MC Console then connects only to a server with exactly that certificate, and checks it before it sends the secret. **Skip the certificate check** accepts any certificate. Don't use it: anyone who can intercept the connection would get the secret.
 
 > **Note:** RCON is not encrypted and listens on all network interfaces. Never forward the RCON port or the MSMP port to the internet. Reach them only over your tailnet or LAN.
 
@@ -302,6 +310,7 @@ In MC Console, click **Add server** and fill in:
 | MSMP port | e.g. `25585` | `management-server-port` |
 | MSMP secret | 40 characters | `management-server-secret` |
 | Use TLS | Same as the server | `management-server-tls-enabled` |
+| Trusted certificate | With TLS and a self-signed certificate: its SHA-256 fingerprint ([TLS](#1-enable-msmp-and-rcon-on-your-server)) | |
 | RCON port | e.g. `25575` | `rcon.port` |
 | RCON password | | `rcon.password` |
 
@@ -336,7 +345,9 @@ Changing `ADMIN_PASSWORD` logs out every open session.
 | **Authentication failed: check the management secret** | The secret in MC Console doesn't match `management-server-secret`. Copy it again ([step 2](#2-find-the-msmp-secret-and-the-rcon-password)). If you set `management-server-allowed-origins`, try leaving it empty. That setting is for browser clients, and MC Console connects from its backend. |
 | **Connection timed out** / **Host unreachable** | MC Console's machine can't reach the server. Check Tailscale on both machines (`tailscale ping <server>`) and any firewall. |
 | **Host not found** | The host name doesn't resolve. In Docker, keep `network_mode: host` so MagicDNS works, or use the IP address. |
-| **TLS error** | The TLS switch doesn't match the server's `management-server-tls-enabled`, or the certificate is self-signed and "Accept self-signed certificate" is off. |
+| **TLS handshake failed** | The TLS switch doesn't match the server's `management-server-tls-enabled`. |
+| **The server's certificate is not trusted** | The certificate is self-signed (or its CA isn't trusted). Compare the fingerprint the test shows with `keytool -list -v` on the server, then click **Trust this certificate**. |
+| **The server's certificate is not the trusted one** | The server presents a different certificate than the one you trusted, for example after you created a new keystore. Check it the same way and trust the new one. |
 | **RCON authentication failed** | The RCON password doesn't match `rcon.password`. |
 | **Connection refused: is RCON enabled on that port?** | `enable-rcon=false` or a different `rcon.port`. |
 | Server stays **Starting** | MSMP is connected but the server hasn't finished loading yet. Large modpacks can take a while. |

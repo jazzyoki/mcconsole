@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import type net from 'node:net';
+import net from 'node:net';
 import { after, describe, it } from 'node:test';
 import { WebSocketServer } from 'ws';
 import { MsmpClient, MsmpError, notificationParam, unwrap } from './msmp.js';
-import { SECRET, fakeMsmp, waitFor, type RpcRequest } from './testing/fakes.js';
+import { SECRET, STATUS, fakeMsmp, selfSignedCertificate, vanillaMsmp, waitFor, type RpcRequest } from './testing/fakes.js';
 
 describe('MsmpClient', async () => {
   const secret = 'a'.repeat(40);
@@ -171,5 +171,54 @@ describe('MsmpClient: JSON-RPC replies', async () => {
       return true;
     });
     client.close();
+  });
+});
+
+describe('MsmpClient: TLS certificates', async () => {
+  const certA = selfSignedCertificate();
+  const certB = selfSignedCertificate();
+  const skip = certA && certB ? false : 'openssl is not available';
+  const fake = certA ? await fakeMsmp(vanillaMsmp, SECRET, certA) : null;
+  after(() => fake?.close());
+
+  const client = (opts: Partial<ConstructorParameters<typeof MsmpClient>[0]>) =>
+    new MsmpClient({ host: '127.0.0.1', port: fake!.port, secret: SECRET, tls: true, tlsInsecure: false, ...opts });
+  const tlsError = (fingerprint: string) => (err: unknown) =>
+    err instanceof MsmpError && err.kind === 'tls' && err.certificate?.fingerprint === fingerprint;
+
+  it('refuses an unchecked self-signed certificate before sending the secret, and reports its fingerprint', { skip }, async () => {
+    const before = fake!.requests();
+    await assert.rejects(client({}).connect(), tlsError(certA!.fingerprint));
+    assert.equal(fake!.requests(), before, 'the request with the secret was sent anyway');
+  });
+
+  it('connects when the certificate matches the pinned fingerprint', { skip }, async () => {
+    const c = client({ tlsFingerprint: certA!.fingerprint });
+    await c.connect();
+    assert.deepEqual(unwrap(await c.call('minecraft:server/status'), 'status'), STATUS);
+    c.close();
+  });
+
+  it('refuses a different certificate than the pinned one, before sending the secret', { skip }, async () => {
+    const before = fake!.requests();
+    await assert.rejects(client({ tlsFingerprint: certB!.fingerprint }).connect(), tlsError(certA!.fingerprint));
+    assert.equal(fake!.requests(), before);
+  });
+
+  it('accepts any certificate only when told to', { skip }, async () => {
+    const c = client({ tlsInsecure: true });
+    await c.connect();
+    c.close();
+  });
+
+  it('times out when the TLS handshake never completes', async () => {
+    const silent = net.createServer(() => undefined);
+    await new Promise<void>((r) => silent.listen(0, '127.0.0.1', r));
+    try {
+      const c = new MsmpClient({ host: '127.0.0.1', port: (silent.address() as net.AddressInfo).port, secret: SECRET, tls: true, tlsInsecure: true, connectTimeoutMs: 200 });
+      await assert.rejects(c.connect(), (err: unknown) => err instanceof MsmpError && err.kind === 'timeout');
+    } finally {
+      silent.close();
+    }
   });
 });

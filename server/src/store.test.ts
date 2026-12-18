@@ -5,7 +5,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import type { ServerConfigInput } from '@mcconsole/shared';
 import { HttpError } from './errors.js';
-import { ServerStore, buildConfig, validHost, type StoredServer } from './store.js';
+import { ServerStore, buildConfig, normalizeFingerprint, validHost, type StoredServer } from './store.js';
 
 const SECRET = 'a'.repeat(40);
 const OTHER_SECRET = 'b'.repeat(40);
@@ -129,5 +129,36 @@ describe('ServerStore: failed saves', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('buildConfig: pinned certificates', () => {
+  const FP = Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, '0').toUpperCase()).join(':');
+  const OTHER = FP.replace(/^00/, 'FF');
+  const pinned = buildConfig(input({ msmpSecret: SECRET, rconPassword: 'pw', msmpTlsFingerprint: FP }));
+  const editPinned = (overrides: Partial<ServerConfigInput>) => buildConfig(input({ msmpSecret: '', rconPassword: '', msmpTlsFingerprint: FP, ...overrides }), pinned);
+
+  it('accepts common spellings of a SHA-256 fingerprint', () => {
+    const plain = FP.replace(/:/g, '');
+    assert.equal(normalizeFingerprint(plain.toLowerCase()), FP);
+    assert.equal(normalizeFingerprint(`SHA256 Fingerprint=${FP}`), FP);
+    assert.equal(normalizeFingerprint('  '), null);
+    assert.throws(() => normalizeFingerprint('AB:CD'), HttpError);
+    assert.equal(pinned.msmp.fingerprint, FP);
+  });
+
+  it('a pin turns "accept any certificate" off', () => {
+    assert.equal(buildConfig(input({ msmpSecret: SECRET, rconPassword: 'pw', msmpTlsFingerprint: FP, msmpTlsInsecure: true })).msmp.tlsInsecure, false);
+  });
+
+  it('keeps the saved secret only for the same pin or a stricter setting', () => {
+    assert.equal(editPinned({}).msmp.secret, SECRET);
+    rejects(() => editPinned({ msmpTlsFingerprint: OTHER }), /MSMP secret again/);
+    rejects(() => editPinned({ msmpTlsFingerprint: '', msmpTlsInsecure: true }), /MSMP secret again/);
+    rejects(() => editPinned({ msmpTlsFingerprint: '' }), /MSMP secret again/); // pinned -> system CAs: re-enter too
+    // From checked-by-CAs to a pin is a different trust, from "accept any" to a pin is stricter.
+    rejects(() => edit({ msmpTlsFingerprint: FP }), /MSMP secret again/);
+    const insecure = buildConfig(input({ msmpSecret: SECRET, rconPassword: 'pw', msmpTlsInsecure: true }));
+    assert.equal(buildConfig(input({ msmpSecret: '', rconPassword: '', msmpTlsFingerprint: FP }), insecure).msmp.secret, SECRET);
   });
 });
