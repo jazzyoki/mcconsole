@@ -11,15 +11,16 @@ import { ServerStore } from './store.js';
 
 const PASSWORD = 'test-password-123';
 
-async function testApp(): Promise<{ app: FastifyInstance; dir: string }> {
+async function testApp(): Promise<{ app: FastifyInstance; dir: string; manager: Manager }> {
   const dir = mkdtempSync(path.join(tmpdir(), 'mcc-routes-'));
+  const manager = new Manager();
   const app = await buildApp({
     auth: new Auth('admin', PASSWORD, 'test-session-secret', 60_000),
     store: new ServerStore(dir),
-    manager: new Manager(),
+    manager,
     webDist: null,
   });
-  return { app, dir };
+  return { app, dir, manager };
 }
 
 async function login(app: FastifyInstance): Promise<string> {
@@ -38,12 +39,14 @@ async function login(app: FastifyInstance): Promise<string> {
 describe('API authentication', () => {
   let app: FastifyInstance;
   let dir: string;
+  let manager: Manager;
   let cookie: string;
   before(async () => {
-    ({ app, dir } = await testApp());
+    ({ app, dir, manager } = await testApp());
     cookie = await login(app);
   });
   after(async () => {
+    manager.stopAll();
     await app.close();
     rmSync(dir, { recursive: true, force: true });
   });
@@ -76,5 +79,33 @@ describe('API authentication', () => {
   it('rejects a forged or expired session cookie', async () => {
     const forged = `${SESSION_COOKIE}=${String(Date.now() + 60_000)}.not-a-signature`;
     assert.equal((await app.inject({ url: '/api/servers', headers: { cookie: forged } })).statusCode, 401);
+  });
+});
+
+describe('Saved credentials', () => {
+  it('the connection test does not send a saved secret to a new address', async () => {
+    const { app, dir, manager } = await testApp();
+    try {
+      const cookie = await login(app);
+      const headers = { cookie, 'x-mcconsole': '1' };
+      const created = await app.inject({
+        method: 'POST',
+        url: '/api/servers',
+        headers,
+        payload: { name: 'S', host: '127.0.0.1', msmpPort: 1, msmpSecret: 'a'.repeat(40), msmpTls: false, msmpTlsInsecure: false, rconEnabled: false, rconPort: 25575 },
+      });
+      assert.equal(created.statusCode, 201);
+      const id = created.json<{ id: string }>().id;
+      const moved = { id, name: 'S', host: '127.0.0.2', msmpPort: 1, msmpSecret: '', msmpTls: false, msmpTlsInsecure: false, rconEnabled: false, rconPort: 25575 };
+      const test = await app.inject({ method: 'POST', url: '/api/servers/test', headers, payload: moved });
+      assert.equal(test.statusCode, 400);
+      assert.match(test.json<{ error: string }>().error, /MSMP secret again/);
+      const save = await app.inject({ method: 'PUT', url: `/api/servers/${id}`, headers, payload: moved });
+      assert.equal(save.statusCode, 400);
+    } finally {
+      manager.stopAll();
+      await app.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

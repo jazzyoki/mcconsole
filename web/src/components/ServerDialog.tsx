@@ -97,8 +97,15 @@ export default function ServerDialog({ existing, onClose, onSaved, onDeleted }: 
   };
 
   const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(form.host.trim());
-  const secretPlaceholder = editing && existing.hasMsmpSecret ? 'Leave empty to keep the saved secret' : '40 letters and digits';
-  const rconPlaceholder = editing && existing.hasRconPassword ? 'Leave empty to keep the saved password' : 'RCON password';
+  // The backend reuses a saved secret only while host, port (and for MSMP, TLS) stay the same.
+  const msmpMoved =
+    editing && (form.host.trim().toLowerCase() !== existing.host.toLowerCase() || Number(form.msmpPort) !== existing.msmpPort ||
+      (existing.msmpTls && !form.msmpTls) || (existing.msmpTls && form.msmpTls && !existing.msmpTlsInsecure && form.msmpTlsInsecure));
+  const rconMoved = editing && (form.host.trim().toLowerCase() !== existing.host.toLowerCase() || Number(form.rconPort) !== existing.rconPort);
+  const secretPlaceholder =
+    editing && existing.hasMsmpSecret ? (msmpMoved ? 'Enter the secret again for the new address' : 'Leave empty to keep the saved secret') : '40 letters and digits';
+  const rconPlaceholder =
+    editing && existing.hasRconPassword ? (rconMoved ? 'Enter the password again for the new address' : 'Leave empty to keep the saved password') : 'RCON password';
 
   return (
     <div className="backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
