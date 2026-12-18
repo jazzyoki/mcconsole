@@ -1,20 +1,8 @@
 import assert from 'node:assert/strict';
-import net from 'node:net';
 import { after, describe, it } from 'node:test';
-import { WebSocketServer, type WebSocket } from 'ws';
 import { Manager, parseStatus } from './manager.js';
-import { decodePackets, encodePacket } from './rcon.js';
 import type { StoredServer } from './store.js';
-
-const SECRET = 'a'.repeat(40);
-
-export async function waitFor(check: () => boolean, timeoutMs = 3000, what = 'condition'): Promise<void> {
-  const end = Date.now() + timeoutMs;
-  while (!check()) {
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 20));
-  }
-}
+import { SECRET, fakeMsmp, fakeRcon, notify, vanillaRcon, waitFor } from './testing/fakes.js';
 
 export function server(overrides: Partial<StoredServer> & { msmpPort: number }): StoredServer {
   return {
@@ -28,33 +16,12 @@ export function server(overrides: Partial<StoredServer> & { msmpPort: number }):
   };
 }
 
-/** A fake MSMP server that answers server/status with one player and hands out the open socket. */
-async function fakeMsmp(): Promise<{ port: number; socket: () => WebSocket | null; close: () => void }> {
-  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
-  await new Promise((r) => wss.once('listening', r));
-  let current: WebSocket | null = null;
-  wss.on('connection', (ws) => {
-    current = ws;
-    ws.on('message', (data) => {
-      const req = JSON.parse(data.toString()) as { id: number; method: string };
-      const result = req.method === 'minecraft:server/status'
-        ? { started: true, players: [{ id: 'u-1', name: 'Steve' }], version: { name: '1.21.10', protocol: 773 } }
-        : null;
-      ws.send(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }));
-    });
-  });
-  return { port: (wss.address() as net.AddressInfo).port, socket: () => current, close: () => wss.close() };
-}
-
-const notify = (ws: WebSocket, name: string, params: unknown) =>
-  ws.send(JSON.stringify({ jsonrpc: '2.0', method: `minecraft:notification/${name}`, params }));
-
 describe('ServerConnection: malformed MSMP notifications', async () => {
   const fake = await fakeMsmp();
   const manager = new Manager();
-  after(() => {
+  after(async () => {
     manager.stopAll();
-    fake.close();
+    await fake.close();
   });
 
   it('ignores malformed notifications and keeps working', async () => {
@@ -100,39 +67,12 @@ describe('parseStatus', () => {
   });
 });
 
-/** A fake RCON server (password "pw") that is slow to authenticate and tracks open and peak sockets. */
-function fakeRcon(authDelayMs: number): Promise<{ port: number; open: () => number; peak: () => number; close: () => void }> {
-  return new Promise((resolve) => {
-    let open = 0;
-    let peak = 0;
-    const server = net.createServer((sock) => {
-      open++;
-      peak = Math.max(peak, open);
-      sock.on('close', () => open--);
-      sock.on('error', () => undefined);
-      let buf = Buffer.alloc(0);
-      sock.on('data', (chunk) => {
-        buf = Buffer.concat([buf, chunk]);
-        const { packets, rest } = decodePackets(buf);
-        buf = rest;
-        for (const p of packets) {
-          if (p.type === 3) setTimeout(() => sock.write(encodePacket(p.body === 'pw' ? p.id : -1, 2, '')), authDelayMs);
-          else sock.write(encodePacket(p.id, 0, p.type === 2 ? `ran: ${p.body}` : 'Unknown request 0'));
-        }
-      });
-    });
-    server.listen(0, '127.0.0.1', () => {
-      resolve({ port: (server.address() as net.AddressInfo).port, open: () => open, peak: () => peak, close: () => server.close() });
-    });
-  });
-}
-
 describe('ServerConnection: RCON connections', async () => {
-  const rcon = await fakeRcon(150);
+  const rcon = await fakeRcon(vanillaRcon({ authDelayMs: 150 }));
   const manager = new Manager();
-  after(() => {
+  after(async () => {
     manager.stopAll();
-    rcon.close();
+    await rcon.close();
   });
 
   it('shares one connection between startup and concurrent commands, and closes it on stop', async () => {

@@ -10,6 +10,9 @@ const TYPE_AUTH = 3;
 
 /** Minecraft reads at most 1460 bytes per incoming packet. */
 export const MAX_COMMAND_BYTES = 1400;
+/** Command output kept per command. The rest of a longer reply is read and dropped. */
+export const MAX_OUTPUT_BYTES = 256 * 1024;
+const MAX_PACKET_BYTES = 1024 * 1024;
 
 export interface RconOptions {
   host: string;
@@ -50,8 +53,11 @@ export function decodePackets(buf: Buffer): { packets: Packet[]; rest: Buffer } 
   let offset = 0;
   while (buf.length - offset >= 4) {
     const length = buf.readInt32LE(offset);
-    if (length < 10 || length > 1024 * 1024) throw new RconError(`Invalid packet length ${length}`, 'network');
+    if (length < 10 || length > MAX_PACKET_BYTES) throw new RconError(`Malformed RCON packet (length ${length})`, 'network');
     if (buf.length - offset < 4 + length) break;
+    if (buf[offset + 2 + length] !== 0 || buf[offset + 3 + length] !== 0) {
+      throw new RconError('Malformed RCON packet (missing end bytes)', 'network');
+    }
     const id = buf.readInt32LE(offset + 4);
     const type = buf.readInt32LE(offset + 8);
     const body = buf.subarray(offset + 12, offset + 4 + length - 2).toString('utf8');
@@ -74,6 +80,8 @@ export class RconClient extends EventEmitter {
   private listener: ((p: Packet) => void) | null = null;
   private queue: Promise<unknown> = Promise.resolve();
   private authed = false;
+  /** Why the connection was dropped, if it was a protocol error rather than the peer closing it. */
+  private failure: RconError | null = null;
 
   constructor(private readonly opts: RconOptions) {
     super();
@@ -110,7 +118,9 @@ export class RconClient extends EventEmitter {
         const { packets, rest } = decodePackets(this.buffer);
         this.buffer = rest;
         for (const p of packets) this.listener?.(p);
-      } catch {
+      } catch (err) {
+        // The stream can't be trusted past a broken frame.
+        this.failure = err instanceof RconError ? err : new RconError(String(err), 'network');
         socket.destroy();
       }
     });
@@ -164,12 +174,30 @@ export class RconClient extends EventEmitter {
     const id = this.nextId++;
     const terminatorId = this.nextId++;
     const parts: string[] = [];
+    let kept = 0;
+    let truncated = false;
+    let responses = 0;
+    const uncertain = 'The command may or may not have run';
     // Large outputs come in several packets. Minecraft answers requests in order, so a second
     // packet with an unknown type marks the end: its reply ("Unknown request 0") comes last.
+    // Minecraft sends at least one response packet per command, even when the output is empty.
     await this.waitFor(
       (p) => {
-        if (p.id === id) parts.push(p.body);
-        return p.id === terminatorId;
+        if (p.id !== id && p.id !== terminatorId) return false;
+        if (p.type !== TYPE_RESPONSE) throw new RconError(`RCON sent an unexpected packet type (${p.type}). ${uncertain}`, 'network');
+        if (p.id === terminatorId) {
+          if (responses === 0) throw new RconError(`RCON ended the reply without the command's response. ${uncertain}`, 'network');
+          return true;
+        }
+        responses++;
+        const size = Buffer.byteLength(p.body, 'utf8');
+        if (kept + size <= MAX_OUTPUT_BYTES) {
+          parts.push(p.body);
+          kept += size;
+        } else {
+          truncated = true;
+        }
+        return false;
       },
       () => {
         socket.write(encodePacket(id, TYPE_COMMAND, text));
@@ -177,16 +205,25 @@ export class RconClient extends EventEmitter {
       },
       this.opts.timeoutMs ?? 10000,
       // The connection is dropped after a timeout (see waitFor). Don't retry automatically: it may have run.
-      'RCON did not answer in time. The command may or may not have run',
+      `RCON did not answer in time. ${uncertain}`,
+      `Connection closed. ${uncertain}`,
     );
-    return stripFormatting(parts.join(''));
+    const output = stripFormatting(parts.join(''));
+    return truncated ? `${output}\n[Output truncated: more than ${MAX_OUTPUT_BYTES / 1024} KB]` : output;
   }
 
   /**
-   * Sends a request and waits for the packet that `match` accepts. On a timeout the socket is destroyed: the
-   * connection's state is unknown, and late replies must not be mistaken for answers to later requests.
+   * Sends a request and waits for the packet that `match` accepts. On a timeout, or when `match` throws, the
+   * socket is destroyed: the connection's state is unknown, and late replies must not be mistaken for answers
+   * to later requests.
    */
-  private waitFor(match: (p: Packet) => boolean, send: () => void, timeoutMs: number, timeoutMessage: string): Promise<Packet> {
+  private waitFor(
+    match: (p: Packet) => boolean,
+    send: () => void,
+    timeoutMs: number,
+    timeoutMessage: string,
+    closedMessage = 'Connection closed',
+  ): Promise<Packet> {
     return new Promise<Packet>((resolve, reject) => {
       const socket = this.socket;
       if (!socket) {
@@ -205,11 +242,21 @@ export class RconClient extends EventEmitter {
       }, timeoutMs);
       const onClose = () => {
         cleanup();
-        reject(new RconError('Connection closed', 'closed'));
+        const failure = this.failure;
+        reject(failure ? new RconError(`${failure.message}. ${closedMessage}`, 'network') : new RconError(closedMessage, 'closed'));
       };
       socket.once('close', onClose);
       this.listener = (p) => {
-        if (match(p)) {
+        let done: boolean;
+        try {
+          done = match(p);
+        } catch (err) {
+          cleanup();
+          socket.destroy();
+          reject(err);
+          return;
+        }
+        if (done) {
           cleanup();
           resolve(p);
         }

@@ -1,0 +1,180 @@
+// Test doubles for Minecraft's RCON and MSMP endpoints. Their wire handling is written independently of the
+// clients in src/, so a framing mistake shared by both sides can't make the tests pass.
+import net from 'node:net';
+import { WebSocketServer, type WebSocket } from 'ws';
+
+export const SECRET = 'a'.repeat(40);
+
+export async function waitFor(check: () => boolean, timeoutMs = 3000, what = 'condition'): Promise<void> {
+  const end = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+// ---------- RCON ----------
+
+export interface RconFrame {
+  id: number;
+  type: number;
+  body: string;
+}
+
+/** One RCON frame, built byte by byte: size, id, type, body, then two NUL bytes (or `end` to corrupt them). */
+export function rconFrame(id: number, type: number, body = '', end: [number, number] = [0, 0]): Buffer {
+  const text = Buffer.from(body, 'utf8');
+  const out = Buffer.alloc(12 + text.length + 2);
+  out.writeInt32LE(out.length - 4, 0);
+  out.writeInt32LE(id, 4);
+  out.writeInt32LE(type, 8);
+  text.copy(out, 12);
+  out[out.length - 2] = end[0];
+  out[out.length - 1] = end[1];
+  return out;
+}
+
+function readFrames(buf: Buffer): { frames: RconFrame[]; rest: Buffer } {
+  const frames: RconFrame[] = [];
+  let at = 0;
+  while (at + 4 <= buf.length) {
+    const size = buf.readInt32LE(at);
+    if (at + 4 + size > buf.length) break;
+    frames.push({ id: buf.readInt32LE(at + 4), type: buf.readInt32LE(at + 8), body: buf.toString('utf8', at + 12, at + 2 + size) });
+    at += 4 + size;
+  }
+  return { frames, rest: buf.subarray(at) };
+}
+
+/** Handles one frame from the client. `send` writes raw bytes back. */
+export type RconHandler = (frame: RconFrame, send: (bytes: Buffer) => void, socket: net.Socket) => void;
+
+/**
+ * Behaves like vanilla Minecraft: password "pw" (auth reply after `authDelayMs`), every command gets exactly one
+ * response frame from `run` (default "ran: <command>"), any other request type gets "Unknown request <type>".
+ */
+export function vanillaRcon(opts: { password?: string; authDelayMs?: number; run?: RconHandler } = {}): RconHandler {
+  const authed = new WeakSet<net.Socket>();
+  return (f, send, socket) => {
+    if (f.type === 3) {
+      const ok = f.body === (opts.password ?? 'pw');
+      if (ok) authed.add(socket);
+      const answer = () => send(rconFrame(ok ? f.id : -1, 2));
+      if (opts.authDelayMs) setTimeout(answer, opts.authDelayMs);
+      else answer();
+    } else if (f.type === 2 && authed.has(socket)) {
+      if (opts.run) opts.run(f, send, socket);
+      else send(rconFrame(f.id, 0, `ran: ${f.body}`));
+    } else {
+      send(rconFrame(f.id, 0, `Unknown request ${f.type.toString(16)}`));
+    }
+  };
+}
+
+export interface FakeRcon {
+  port: number;
+  /** Connections open right now, and the most that were open at once. */
+  open: () => number;
+  peak: () => number;
+  close: () => Promise<void>;
+}
+
+export async function fakeRcon(handler: RconHandler): Promise<FakeRcon> {
+  let open = 0;
+  let peak = 0;
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((socket) => {
+    open++;
+    peak = Math.max(peak, open);
+    sockets.add(socket);
+    socket.on('close', () => {
+      open--;
+      sockets.delete(socket);
+    });
+    socket.on('error', () => undefined);
+    let buf: Buffer = Buffer.alloc(0);
+    socket.on('data', (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      const { frames, rest } = readFrames(buf);
+      buf = rest;
+      for (const f of frames) {
+        handler(f, (bytes) => {
+          if (!socket.destroyed) socket.write(bytes);
+        }, socket);
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    port: (server.address() as net.AddressInfo).port,
+    open: () => open,
+    peak: () => peak,
+    close: () =>
+      new Promise((resolve) => {
+        for (const s of sockets) s.destroy();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+// ---------- MSMP ----------
+
+export interface RpcRequest {
+  jsonrpc?: unknown;
+  id?: unknown;
+  method: string;
+  params?: unknown;
+}
+
+export type MsmpHandler = (req: RpcRequest, ws: WebSocket) => void;
+
+export const STATUS = { started: true, players: [{ id: 'u-1', name: 'Steve' }], version: { name: '1.21.10', protocol: 773 } };
+
+/** Answers server/status with STATUS and serversettings reads with fixed values; other methods get an error. */
+export const vanillaMsmp: MsmpHandler = (req, ws) => {
+  if (req.method === 'minecraft:server/status') result(ws, req.id, STATUS);
+  else if (req.method === 'minecraft:serversettings/max_players') result(ws, req.id, 20);
+  else if (req.method === 'minecraft:serversettings/motd') result(ws, req.id, 'A server');
+  else ws.send(JSON.stringify({ jsonrpc: '2.0', id: req.id, error: { code: -32601, message: 'Method not found' } }));
+};
+
+export const result = (ws: WebSocket, id: unknown, value: unknown) => ws.send(JSON.stringify({ jsonrpc: '2.0', id, result: value }));
+export const notify = (ws: WebSocket, name: string, params: unknown) =>
+  ws.send(JSON.stringify({ jsonrpc: '2.0', method: `minecraft:notification/${name}`, params }));
+
+export interface FakeMsmp {
+  port: number;
+  /** The most recent client connection. */
+  socket: () => WebSocket | null;
+  connections: () => number;
+  close: () => Promise<void>;
+}
+
+export async function fakeMsmp(handler: MsmpHandler = vanillaMsmp, secret = SECRET): Promise<FakeMsmp> {
+  const wss = new WebSocketServer({
+    port: 0,
+    host: '127.0.0.1',
+    verifyClient: (info, cb) => cb(info.req.headers.authorization === `Bearer ${secret}`, 401, 'Unauthorized'),
+  });
+  await new Promise((resolve) => wss.once('listening', resolve));
+  let current: WebSocket | null = null;
+  let connections = 0;
+  wss.on('connection', (ws) => {
+    current = ws;
+    connections++;
+    ws.on('message', (data) => {
+      const parsed = JSON.parse(data.toString()) as RpcRequest | RpcRequest[];
+      for (const req of Array.isArray(parsed) ? parsed : [parsed]) handler(req, ws);
+    });
+  });
+  return {
+    port: (wss.address() as net.AddressInfo).port,
+    socket: () => current,
+    connections: () => connections,
+    close: () =>
+      new Promise((resolve) => {
+        for (const c of wss.clients) c.terminate();
+        wss.close(() => resolve());
+      }),
+  };
+}
