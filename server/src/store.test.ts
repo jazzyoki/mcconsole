@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import type { ServerConfigInput } from '@mcconsole/shared';
 import { HttpError } from './errors.js';
-import { buildConfig, type StoredServer } from './store.js';
+import { ServerStore, buildConfig, validHost, type StoredServer } from './store.js';
 
 const SECRET = 'a'.repeat(40);
 const OTHER_SECRET = 'b'.repeat(40);
@@ -59,5 +62,72 @@ describe('buildConfig: saved credentials stay bound to their destination', () =>
     rejects(() => buildConfig(input({ host: '100.64.0.99', msmpSecret: '', rconPassword: '', rconEnabled: true }), off), /RCON password is required/);
     // Turning RCON off without moving keeps the password for later.
     assert.equal(edit({ rconEnabled: false }).rcon.password, 'rcon-pw');
+  });
+});
+
+describe('buildConfig: input types', () => {
+  const valid = input({ msmpSecret: SECRET, rconPassword: 'pw' });
+  const bad = (overrides: Record<string, unknown>, re: RegExp) =>
+    rejects(() => buildConfig({ ...valid, ...overrides } as Partial<ServerConfigInput>), re);
+
+  it('rejects strings where true/false is expected, instead of reading them as true', () => {
+    bad({ msmpTlsInsecure: 'false' }, /true or false/);
+    bad({ msmpTls: 'yes' }, /true or false/);
+    bad({ rconEnabled: 'false' }, /true or false/);
+  });
+
+  it('rejects other wrong types with 400', () => {
+    bad({ msmpSecret: 1234 }, /text/);
+    bad({ rconPassword: ['x'] }, /text/);
+    bad({ name: 42 }, /Name/);
+    bad({ host: null }, /Host/);
+    bad({ msmpPort: '25585' }, /port/);
+    bad({ rconPort: 25575.5 }, /port/);
+  });
+
+  it('checks host names and addresses properly', () => {
+    for (const ok of ['mc.example.com', 'mcserv', 'MC-1.example', '100.64.0.12', '::1', '[fd7a:115c::1]']) assert.ok(validHost(ok), ok);
+    for (const no of ['999.1.1.1', '1.2.3', '1.2.3.4.5', 'exa_mple.com', '-bad.com', 'bad-.com', 'a..b', `${'a'.repeat(64)}.com`, 'ws://mc', 'mc/path', '[mc.example]']) {
+      assert.ok(!validHost(no), no);
+    }
+    assert.equal(buildConfig({ ...valid, host: '[fd7a:115c::1]' }).host, 'fd7a:115c::1', 'brackets are dropped');
+  });
+});
+
+describe('ServerStore: failed saves', () => {
+  const setup = () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'mcc-store-'));
+    const store = new ServerStore(dir);
+    const first = buildConfig(input({ name: 'First', msmpSecret: SECRET, rconPassword: 'pw' }));
+    store.add(first);
+    return { dir, store, first, file: path.join(dir, 'servers.json') };
+  };
+
+  it('keeps the previous list when the temporary file cannot be written', () => {
+    const { dir, store, first, file } = setup();
+    try {
+      mkdirSync(`${file}.tmp`); // writing the temporary file now fails
+      const second = buildConfig(input({ name: 'Second', msmpSecret: SECRET, rconPassword: 'pw' }));
+      assert.throws(() => store.add(second), (err: unknown) => err instanceof HttpError && err.status === 500);
+      assert.throws(() => store.remove(first.id), HttpError);
+      assert.deepEqual(store.list().map((s) => s.name), ['First']);
+      assert.deepEqual(new ServerStore(dir).list().map((s) => s.name), ['First']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the previous list and cleans up when the rename fails', () => {
+    const { dir, store, first, file } = setup();
+    try {
+      rmSync(file);
+      mkdirSync(file); // renaming onto a directory fails
+      writeFileSync(path.join(file, 'keep'), '');
+      assert.throws(() => store.remove(first.id), (err: unknown) => err instanceof HttpError && err.status === 500);
+      assert.equal(store.get(first.id).name, 'First', 'the failed delete must not change the list');
+      assert.ok(!existsSync(`${file}.tmp`), 'temporary file left behind');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -141,3 +141,51 @@ describe('Connection test', () => {
     });
   }
 });
+
+describe('Request validation', () => {
+  it('rejects wrongly typed input with 400 before anything is sent to the server', async () => {
+    const { app, dir, manager } = await testApp();
+    try {
+      const cookie = await login(app);
+      const headers = { cookie, 'x-mcconsole': '1' };
+      const created = await app.inject({
+        method: 'POST',
+        url: '/api/servers',
+        headers,
+        payload: { name: 'S', host: '127.0.0.1', msmpPort: 1, msmpSecret: SECRET, msmpTls: false, msmpTlsInsecure: false, rconEnabled: false, rconPort: 25575 },
+      });
+      const id = created.json<{ id: string }>().id;
+      const cases: [string, string, unknown][] = [
+        ['PUT', 'settings', { max_players: '20' }],
+        ['PUT', 'settings', { view_distance: 99 }],
+        ['PUT', 'settings', { enforce_allowlist: 'true' }],
+        ['PUT', 'settings', { difficulty: 3 }],
+        ['PUT', 'settings', ['motd']],
+        ['POST', 'players/kick', { players: { name: 'Steve' } }],
+        ['POST', 'players/kick', { players: [{ name: 5 }] }],
+        ['POST', 'access/ip_bans/add', { ip: 'abc' }],
+        ['POST', 'access/ip_bans/add', { ip: '999.1.1.1' }],
+        ['POST', 'access/operators/add', { name: 'Steve', permissionLevel: '4' }],
+        ['POST', 'access/bans/add', { name: 'Steve', reason: 7 }],
+        ['POST', 'save', { flush: 'yes' }],
+        ['POST', 'message', { message: 5 }],
+        ['POST', 'message', { message: 'hi', overlay: 'true' }],
+        ['POST', 'rcon', { command: ['list'] }],
+        ['PUT', 'gamerules', { key: 'keep_inventory', value: 'true' }],
+        ['PUT', 'gamerules', { key: 'a b', value: true }],
+      ];
+      for (const [method, path, payload] of cases) {
+        const res = await app.inject({ method: method as 'PUT' | 'POST', url: `/api/servers/${id}/${path}`, headers, payload: payload as object });
+        assert.equal(res.statusCode, 400, `${method} ${path} ${JSON.stringify(payload)} -> ${res.statusCode} ${res.body}`);
+      }
+      // A valid request gets past validation (and then fails because nothing is listening on port 1).
+      const ok = await app.inject({ method: 'PUT', url: `/api/servers/${id}/settings`, headers, payload: { view_distance: 12 } });
+      assert.equal(ok.statusCode, 502);
+      assert.match(ok.json<{ error: string }>().error, /not connected/);
+    } finally {
+      manager.stopAll();
+      await app.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,10 +1,13 @@
 // Persists server connection configs (including secrets) to DATA_DIR/servers.json.
 // The file is written with mode 0600 and secrets never leave the backend.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { ServerConfigInput, ServerConfigView } from '@mcconsole/shared';
-import { HttpError } from './errors.js';
+import { errorMessage, HttpError } from './errors.js';
+import { bool, text, validHost } from './validate.js';
+
+export { validHost };
 
 export interface StoredServer {
   id: string;
@@ -15,7 +18,6 @@ export interface StoredServer {
   createdAt: string;
 }
 
-const HOST_RE = /^[A-Za-z0-9.\-:[\]]+$/;
 const SECRET_RE = /^[A-Za-z0-9]{40}$/;
 
 export function toView(s: StoredServer): ServerConfigView {
@@ -34,9 +36,10 @@ export function toView(s: StoredServer): ServerConfigView {
 }
 
 function port(value: unknown, field: string): number {
-  const n = Number(value);
-  if (!Number.isInteger(n) || n < 1 || n > 65535) throw new HttpError(400, `${field} must be a port number (1-65535)`);
-  return n;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 65535) {
+    throw new HttpError(400, `${field} must be a port number (1-65535)`);
+  }
+  return value;
 }
 
 /** True if the new TLS settings protect the connection less than the old ones. */
@@ -51,21 +54,26 @@ function weakerTls(before: StoredServer['msmp'], tls: boolean, tlsInsecure: bool
  * Otherwise the saved secret is not reused, so an edit can't redirect credentials the UI never shows.
  */
 export function buildConfig(input: Partial<ServerConfigInput>, existing?: StoredServer): StoredServer {
-  const name = String(input.name ?? '').trim();
+  // Every field is checked for its JSON type: input comes from the request body, not from TypeScript.
+  const raw = input as Record<string, unknown>;
+  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
   if (!name || name.length > 64) throw new HttpError(400, 'Name is required (max 64 characters)');
-  const host = String(input.host ?? '').trim();
-  if (!host || !HOST_RE.test(host)) throw new HttpError(400, 'Host must be an IP address or host name, without ws:// or a path');
-  const msmpPort = port(input.msmpPort, 'MSMP port');
-  const tls = input.msmpTls ?? true;
-  const tlsInsecure = input.msmpTlsInsecure ?? false;
-  const rconEnabled = Boolean(input.rconEnabled);
-  const rconPort = port(input.rconPort ?? 25575, 'RCON port');
+  let host = typeof raw.host === 'string' ? raw.host.trim() : '';
+  if (!host || !validHost(host)) throw new HttpError(400, 'Host must be an IP address or host name, without ws:// or a path');
+  if (host.startsWith('[')) host = host.slice(1, -1); // IPv6 is stored without brackets
+  const msmpPort = port(raw.msmpPort, 'MSMP port');
+  const tls = bool(raw.msmpTls, 'MSMP TLS', true);
+  const tlsInsecure = bool(raw.msmpTlsInsecure, '"Accept any certificate"', false);
+  const rconEnabled = bool(raw.rconEnabled, 'RCON enabled', false);
+  const rconPort = port(raw.rconPort ?? 25575, 'RCON port');
+  const secretInput = text(raw.msmpSecret, 'The MSMP secret', 256);
+  const passwordInput = text(raw.rconPassword, 'The RCON password', 1024);
 
   const sameHost = !!existing && existing.host.toLowerCase() === host.toLowerCase();
   const msmpBound = sameHost && existing.msmp.port === msmpPort && !weakerTls(existing.msmp, tls, tlsInsecure);
   const rconBound = sameHost && existing.rcon.port === rconPort;
 
-  let secret = input.msmpSecret?.trim() ?? '';
+  let secret = secretInput.trim();
   if (!secret && existing?.msmp.secret) {
     if (!msmpBound) {
       throw new HttpError(400, 'Enter the MSMP secret again: the saved one is only reused while host, port and TLS settings stay the same');
@@ -75,7 +83,7 @@ export function buildConfig(input: Partial<ServerConfigInput>, existing?: Stored
   if (!secret) throw new HttpError(400, 'The MSMP secret is required');
   if (!SECRET_RE.test(secret)) throw new HttpError(400, 'The MSMP secret must be exactly 40 letters and digits (management-server-secret)');
 
-  let password = input.rconPassword ?? '';
+  let password = passwordInput;
   if (!password && existing?.rcon.password) {
     if (rconBound) password = existing.rcon.password;
     else if (rconEnabled) {
@@ -119,26 +127,34 @@ export class ServerStore {
   }
 
   add(server: StoredServer): void {
-    this.servers.push(server);
-    this.save();
+    this.commit([...this.servers, server]);
   }
 
   replace(server: StoredServer): void {
     const i = this.servers.findIndex((x) => x.id === server.id);
     if (i < 0) throw new HttpError(404, 'Server not found');
-    this.servers[i] = server;
-    this.save();
+    this.commit(this.servers.map((x, j) => (j === i ? server : x)));
   }
 
   remove(id: string): void {
     this.get(id);
-    this.servers = this.servers.filter((x) => x.id !== id);
-    this.save();
+    this.commit(this.servers.filter((x) => x.id !== id));
   }
 
-  private save(): void {
+  /** Writes the new list, then makes it current. If writing fails, nothing changes (on disk or in memory). */
+  private commit(next: StoredServer[]): void {
     const tmp = `${this.file}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ servers: this.servers }, null, 2), { mode: 0o600 });
-    renameSync(tmp, this.file);
+    try {
+      writeFileSync(tmp, JSON.stringify({ servers: next }, null, 2), { mode: 0o600 });
+      renameSync(tmp, this.file);
+    } catch (err) {
+      try {
+        rmSync(tmp, { force: true });
+      } catch {
+        // best effort
+      }
+      throw new HttpError(500, `Could not save the server list: ${errorMessage(err)}`);
+    }
+    this.servers = next;
   }
 }
