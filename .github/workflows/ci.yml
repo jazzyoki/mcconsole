@@ -89,6 +89,21 @@ jobs:
           test "$(login ci-admin wrong-password)" = 401
           test "$(login admin ci-password-123)" = 401
           curl -fsS http://localhost:8080/ | grep -q '<div id="root">'
+      - name: Protected routes need the session cookie
+        run: |
+          status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+          jar="$RUNNER_TEMP/cookies.txt"
+          test "$(status -c "$jar" -H 'content-type: application/json' -H 'x-mcconsole: 1' \
+            --data '{"username":"ci-admin","password":"ci-password-123"}' http://localhost:8080/api/auth/login)" = 200
+          # The router decodes %61 to "a": the encoded spelling must not get around the check.
+          for path in /api/servers /%61pi/servers; do
+            test "$(status http://localhost:8080$path)" = 401
+            test "$(status -b "$jar" http://localhost:8080$path)" = 200
+          done
+          # Changes also need the header a cross-site form can't send.
+          test "$(status -b "$jar" -H 'content-type: application/json' --data '{}' http://localhost:8080/api/servers/test)" = 403
+          test "$(status -b "$jar" -H 'x-mcconsole: 1' -X POST http://localhost:8080/api/auth/logout)" = 200
+          test "$(status -b "$jar" http://localhost:8080/api/servers)" = 401
       - name: The image's health check passes
         run: docker exec mcconsole sh -c "$(docker inspect --format '{{index .Config.Healthcheck.Test 1}}' mcconsole)"
       - name: Container logs
