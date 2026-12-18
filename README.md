@@ -153,7 +153,7 @@ A few things to know:
 On a machine that can reach your servers (for example any machine in your tailnet):
 
 ```sh
-git clone https://github.com/<you>/mcconsole.git
+git clone https://github.com/jazzyoki/mcconsole.git
 cd mcconsole
 cp .env.example .env
 # edit .env and set ADMIN_PASSWORD (at least 8 characters)
@@ -174,7 +174,7 @@ docker compose up -d --build
 #### Option B: From source with Node.js
 
 ```sh
-git clone https://github.com/<you>/mcconsole.git
+git clone https://github.com/jazzyoki/mcconsole.git
 cd mcconsole
 npm ci
 npm run build
