@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { GameRule, ServerSummary } from '@mcconsole/shared';
 import { api, errorText } from '../api';
 import { useToast } from '../toast';
@@ -8,18 +8,25 @@ export default function GameRulesTab({ server }: { server: ServerSummary }) {
   const notify = useToast();
   const rules = useLoad<GameRule[]>(server.msmp.connected ? `/servers/${server.id}/gamerules` : null);
   const [query, setQuery] = useState('');
-  const [pending, setPending] = useState<string | null>(null);
+  // Each rule has its own pending state, so one edit finishing doesn't re-enable another rule's control.
+  const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
 
-  const update = async (key: string, value: boolean | number) => {
-    setPending(key);
+  /** Sends one change. Returns false if the server refused it; the shown value is then the confirmed one. */
+  const update = async (key: string, value: boolean | number): Promise<boolean> => {
+    setPending((p) => new Set(p).add(key));
     try {
       const updated = await api.put<GameRule>(`/servers/${server.id}/gamerules`, { key, value });
       rules.setData((list) => list?.map((r) => (r.key === key ? updated : r)) ?? null);
+      return true;
     } catch (err) {
-      notify(errorText(err), 'error');
-      rules.reload();
+      notify(`${key}: ${errorText(err)}`, 'error');
+      return false;
     } finally {
-      setPending(null);
+      setPending((p) => {
+        const next = new Set(p);
+        next.delete(key);
+        return next;
+      });
     }
   };
 
@@ -45,9 +52,9 @@ export default function GameRulesTab({ server }: { server: ServerSummary }) {
               <span style={{ fontSize: 13, fontWeight: 500, overflowWrap: 'anywhere' }}>{r.key.replace(/^minecraft:/, '')}</span>
             </div>
             {r.type === 'boolean' ? (
-              <input type="checkbox" className="sw" aria-label={r.key} checked={r.value === true} disabled={pending === r.key} onChange={(e) => void update(r.key, e.target.checked)} />
+              <input type="checkbox" className="sw" aria-label={r.key} checked={r.value === true} disabled={pending.has(r.key)} onChange={(e) => void update(r.key, e.target.checked)} />
             ) : (
-              <IntRule key={`${r.key}=${String(r.value)}`} rule={r} disabled={pending === r.key} onSave={(v) => void update(r.key, v)} />
+              <IntRule key={`${r.key}=${String(r.value)}`} rule={r} disabled={pending.has(r.key)} onSave={(v) => update(r.key, v)} />
             )}
           </li>
         ))}
@@ -57,13 +64,24 @@ export default function GameRulesTab({ server }: { server: ServerSummary }) {
   );
 }
 
-/** Number input that saves on Enter or when it loses focus. */
-function IntRule({ rule, disabled, onSave }: { rule: GameRule; disabled: boolean; onSave: (v: number) => void }) {
+/** Number input that saves on Enter or when it loses focus. A blank or invalid entry goes back to the current value. */
+export function IntRule({ rule, disabled, onSave }: { rule: GameRule; disabled: boolean; onSave: (v: number) => Promise<boolean> }) {
   const [text, setText] = useState(String(rule.value));
-  const commit = () => {
-    const n = Number(text);
-    if (!Number.isInteger(n)) setText(String(rule.value));
-    else if (n !== rule.value) onSave(n);
+  const saving = useRef(false);
+  const commit = async () => {
+    if (saving.current) return; // Enter, then blur: one save
+    const trimmed = text.trim();
+    const n = Number(trimmed);
+    if (trimmed === '' || !Number.isSafeInteger(n)) {
+      setText(String(rule.value));
+      return;
+    }
+    if (n === rule.value) return;
+    saving.current = true;
+    const ok = await onSave(n);
+    saving.current = false;
+    // On success the parent re-renders this rule with the new value; on failure show the confirmed one again.
+    if (!ok) setText(String(rule.value));
   };
   return (
     <input
@@ -73,8 +91,8 @@ function IntRule({ rule, disabled, onSave }: { rule: GameRule; disabled: boolean
       value={text}
       disabled={disabled}
       onChange={(e) => setText(e.target.value)}
-      onBlur={commit}
-      onKeyDown={(e) => e.key === 'Enter' && commit()}
+      onBlur={() => void commit()}
+      onKeyDown={(e) => e.key === 'Enter' && void commit()}
       style={{ width: 120 }}
     />
   );

@@ -8,12 +8,25 @@ import { useToast } from '../toast';
 const DEFAULT_SAVED = ['list', 'weather clear', 'time set day', 'save-all'];
 const HISTORY_MAX = 50;
 
-function loadSaved(id: string): string[] {
+/** Saved commands from browser storage. Storage can be blocked or hold anything: fall back to the defaults. */
+export function loadSaved(id: string): string[] {
   try {
     const raw = localStorage.getItem(`mcc:saved:${id}`);
-    return raw ? (JSON.parse(raw) as string[]) : DEFAULT_SAVED;
+    if (!raw) return DEFAULT_SAVED;
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.every((c) => typeof c === 'string') ? parsed.slice(0, 100) : DEFAULT_SAVED;
   } catch {
     return DEFAULT_SAVED;
+  }
+}
+
+/** Stores the saved commands; false if the browser refuses (blocked storage, full quota). */
+function storeSaved(id: string, saved: string[]): boolean {
+  try {
+    localStorage.setItem(`mcc:saved:${id}`, JSON.stringify(saved));
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -26,6 +39,7 @@ export default function ConsoleTab({ server }: { server: ServerSummary }) {
   const [history, setHistory] = useState<string[]>([]);
   const [historyPos, setHistoryPos] = useState(-1);
   const [saved, setSaved] = useState<string[]>(() => loadSaved(server.id));
+  const [storageFailed, setStorageFailed] = useState(false);
   const [message, setMessage] = useState('');
   const [overlay, setOverlay] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -41,7 +55,8 @@ export default function ConsoleTab({ server }: { server: ServerSummary }) {
   }, [log.length]);
 
   useEffect(() => {
-    localStorage.setItem(`mcc:saved:${server.id}`, JSON.stringify(saved));
+    // Without storage the list still works; it just lasts until the page is reloaded.
+    setStorageFailed(!storeSaved(server.id, saved));
   }, [saved, server.id]);
 
   const run = async (cmd: string) => {
@@ -179,6 +194,11 @@ export default function ConsoleTab({ server }: { server: ServerSummary }) {
               <button type="button" className="btn subtle" style={{ fontFamily: 'var(--sans)' }} disabled={!command.trim() || saved.includes(command.trim())} onClick={() => setSaved((s) => [...s, command.trim()])}>
                 + Save current
               </button>
+              {storageFailed && (
+                <span className="muted" role="status" style={{ fontSize: 12 }}>
+                  This browser doesn't let MC Console store them: saved commands last until you reload.
+                </span>
+              )}
             </div>
           </>
         ) : (
