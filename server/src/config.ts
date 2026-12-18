@@ -37,7 +37,8 @@ function num(value: string | undefined, fallback: number): number {
 
 export const config = {
   port: num(env.PORT, 8080),
-  host: env.HOST ?? '0.0.0.0',
+  /** Address to listen on. 0.0.0.0 = every interface; a Tailscale IP keeps the UI on the tailnet. */
+  host: env.HOST || '0.0.0.0',
   dataDir: path.resolve(env.DATA_DIR ?? './data'),
   webDist: path.resolve(env.WEB_DIST ?? path.join(here, '../../web/dist')),
   adminUsername: env.ADMIN_USERNAME || 'admin',

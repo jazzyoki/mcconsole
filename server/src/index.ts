@@ -45,3 +45,6 @@ process.on('SIGINT', () => void shutdown());
 process.on('SIGTERM', () => void shutdown());
 
 await app.listen({ port: config.port, host: config.host });
+if (config.host === '0.0.0.0' || config.host === '::') {
+  app.log.info('Listening on every network interface. Set HOST to the Tailscale IP (or 127.0.0.1 behind tailscale serve) to limit who can reach MC Console.');
+}

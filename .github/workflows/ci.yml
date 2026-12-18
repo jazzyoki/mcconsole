@@ -89,6 +89,8 @@ jobs:
           test "$(login ci-admin wrong-password)" = 401
           test "$(login admin ci-password-123)" = 401
           curl -fsS http://localhost:8080/ | grep -q '<div id="root">'
+      - name: The image's health check passes
+        run: docker exec mcconsole sh -c "$(docker inspect --format '{{index .Config.Healthcheck.Test 1}}' mcconsole)"
       - name: Container logs
         if: always()
         run: docker compose logs

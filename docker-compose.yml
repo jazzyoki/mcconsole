@@ -22,6 +22,10 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in docker-compose.yml or in .env}
       # Port for the web UI and API
       PORT: ${PORT:-8080}
+      # Address to listen on. 0.0.0.0 means every interface of this host, your LAN included.
+      # Use this machine's Tailscale IP (`tailscale ip -4`) to accept connections only over Tailscale,
+      # or 127.0.0.1 behind `tailscale serve`.
+      HOST: ${HOST:-0.0.0.0}
       # Set to "true" when MC Console is served over HTTPS (e.g. behind `tailscale serve`)
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       # Set to "loopback" behind `tailscale serve` on this host, so logins are counted per user.

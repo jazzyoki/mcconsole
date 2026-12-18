@@ -206,6 +206,8 @@ On a machine that can reach your servers (for example any machine in your tailne
 
 Open `http://<that machine>:8080` and log in with your username and password.
 
+**Who can reach it:** by default MC Console listens on every network interface of the host (`HOST: 0.0.0.0`), your LAN included. To accept connections only over Tailscale, set `HOST` to the machine's Tailscale IP (`tailscale ip -4`). Behind `tailscale serve`, set it to `127.0.0.1` ([HTTPS on your tailnet](#https-on-your-tailnet-optional)). A firewall rule for the port works too. With a Tailscale IP, MC Console can only start once Tailscale is up; until then the container restarts and tries again.
+
 The compose file uses **host networking**, so the container can reach your servers through the host's Tailscale connection and resolve MagicDNS names. Server configs are kept in the Docker volume `mcconsole-data`.
 
 If `docker compose` stops with `Set ADMIN_PASSWORD in docker-compose.yml or in .env`, the password isn't set yet. If the container keeps restarting, `docker compose logs` shows why, for example a password shorter than 8 characters.
@@ -224,6 +226,7 @@ services:
       ADMIN_USERNAME: admin
       ADMIN_PASSWORD: change-me   # required: at least 8 characters (MC Console refuses to start with "change-me")
       PORT: 8080                  # port for the web UI and API
+      HOST: 0.0.0.0               # address to listen on: your Tailscale IP to stay on the tailnet, 127.0.0.1 behind `tailscale serve`
       COOKIE_SECURE: "false"      # "true" when served over HTTPS, e.g. behind `tailscale serve`
       TRUST_PROXY: ""             # "loopback" behind `tailscale serve`; empty when nothing is in front
       POLL_INTERVAL_MS: 5000      # how often each server is asked for its status
@@ -286,7 +289,7 @@ WantedBy=multi-user.target
 tailscale serve --bg 8080
 ```
 
-Then set `COOKIE_SECURE` to `true` and `TRUST_PROXY` to `loopback` (in `docker-compose.yml` or `.env`) and restart MC Console. `TRUST_PROXY` lets MC Console see who is really logging in, so the login limit counts each user separately rather than everyone behind the proxy as one. Only set it when a proxy is in front: otherwise anyone could fake their address and get around the limit.
+Then set `COOKIE_SECURE` to `true`, `TRUST_PROXY` to `loopback` and `HOST` to `127.0.0.1` (in `docker-compose.yml` or `.env`) and restart MC Console. With `HOST` on loopback, the plain HTTP port is no longer reachable from other machines; everyone goes through HTTPS. `TRUST_PROXY` lets MC Console see who is really logging in, so the login limit counts each user separately rather than everyone behind the proxy as one. Only set it when a proxy is in front: otherwise anyone could fake their address and get around the limit.
 
 ### 4. Add your servers
 
@@ -313,6 +316,7 @@ MC Console reads these environment variables. With Docker, set them under `envir
 | `ADMIN_PASSWORD` | *(required)* | Password for the web UI, at least 8 characters |
 | `ADMIN_USERNAME` | `admin` | Username for the web UI |
 | `PORT` | `8080` | Port for the web UI and API |
+| `HOST` | `0.0.0.0` | Address to listen on. `0.0.0.0` is every interface; the Tailscale IP keeps MC Console on the tailnet; `127.0.0.1` behind `tailscale serve` |
 | `COOKIE_SECURE` | `false` | Set to `true` when MC Console is served over HTTPS |
 | `TRUST_PROXY` | *(empty)* | Proxies allowed to report the client address (`X-Forwarded-For`): `loopback` for `tailscale serve` on the same host, or addresses/CIDRs separated by commas. Leave empty when nothing is in front of MC Console |
 | `POLL_INTERVAL_MS` | `5000` | How often each server's status is requested |
@@ -342,6 +346,7 @@ Changing `ADMIN_PASSWORD` logs out every open session.
 
 - MC Console has full control over your servers. Run it only on a private network and use a strong `ADMIN_PASSWORD`.
 - Never expose the MSMP or RCON ports, or MC Console itself, to the internet without extra protection.
+- By default MC Console listens on every interface of its host. Set `HOST` to the Tailscale IP (or `127.0.0.1` behind `tailscale serve`) so only your tailnet can reach the login page.
 - Logins are rate-limited (10 failed attempts per 15 minutes per IP). Sessions are signed cookies with `HttpOnly` and `SameSite=Strict`. Requests that change something need a custom header, which protects against CSRF.
 - Console commands run over RCON with full console permissions.
 
