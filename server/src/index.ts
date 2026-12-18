@@ -22,7 +22,7 @@ const app = await buildApp({
   store,
   manager,
   logger: { level: config.logLevel },
-  trustProxy: true,
+  trustProxy: config.trustProxy,
   webDist: config.webDist,
 });
 

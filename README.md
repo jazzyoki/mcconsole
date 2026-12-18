@@ -225,6 +225,7 @@ services:
       ADMIN_PASSWORD: change-me   # required: at least 8 characters (MC Console refuses to start with "change-me")
       PORT: 8080                  # port for the web UI and API
       COOKIE_SECURE: "false"      # "true" when served over HTTPS, e.g. behind `tailscale serve`
+      TRUST_PROXY: ""             # "loopback" behind `tailscale serve`; empty when nothing is in front
       POLL_INTERVAL_MS: 5000      # how often each server is asked for its status
       DEGRADED_PING_MS: 100       # MSMP round trip (ms) above which a server counts as "degraded"
       SESSION_DAYS: 7             # how long a login lasts
@@ -285,7 +286,7 @@ WantedBy=multi-user.target
 tailscale serve --bg 8080
 ```
 
-Then set `COOKIE_SECURE` to `true` (in `docker-compose.yml` or `.env`) and restart MC Console.
+Then set `COOKIE_SECURE` to `true` and `TRUST_PROXY` to `loopback` (in `docker-compose.yml` or `.env`) and restart MC Console. `TRUST_PROXY` lets MC Console see who is really logging in, so the login limit counts each user separately rather than everyone behind the proxy as one. Only set it when a proxy is in front: otherwise anyone could fake their address and get around the limit.
 
 ### 4. Add your servers
 
@@ -313,6 +314,7 @@ MC Console reads these environment variables. With Docker, set them under `envir
 | `ADMIN_USERNAME` | `admin` | Username for the web UI |
 | `PORT` | `8080` | Port for the web UI and API |
 | `COOKIE_SECURE` | `false` | Set to `true` when MC Console is served over HTTPS |
+| `TRUST_PROXY` | *(empty)* | Proxies allowed to report the client address (`X-Forwarded-For`): `loopback` for `tailscale serve` on the same host, or addresses/CIDRs separated by commas. Leave empty when nothing is in front of MC Console |
 | `POLL_INTERVAL_MS` | `5000` | How often each server's status is requested |
 | `DEGRADED_PING_MS` | `100` | MSMP round-trip time above which a server counts as "degraded" |
 | `SESSION_DAYS` | `7` | How long a login lasts |

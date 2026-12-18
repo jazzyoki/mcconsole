@@ -117,11 +117,12 @@ export function registerRoutes(app: FastifyInstance, deps: { auth: Auth; store: 
 
   // ---------- session ----------
   app.post('/api/auth/login', async (req, reply) => {
-    const body = (req.body ?? {}) as { username?: string; password?: string };
-    if (!auth.allowAttempt(req.ip)) throw new HttpError(429, 'Too many failed attempts. Try again in 15 minutes.');
-    if (!auth.checkCredentials(req.ip, String(body.username ?? ''), String(body.password ?? ''))) {
-      throw new HttpError(401, 'Wrong username or password');
-    }
+    const body = (req.body ?? {}) as { username?: unknown; password?: unknown };
+    // req.ip is the peer address unless TRUST_PROXY names proxies allowed to set X-Forwarded-For.
+    const result = await auth.login(req.ip, String(body.username ?? ''), String(body.password ?? ''));
+    if (result === 'limited') throw new HttpError(429, 'Too many failed attempts. Try again in 15 minutes.');
+    if (result === 'busy') throw new HttpError(429, 'Too many login attempts right now. Try again in a moment.');
+    if (result === 'wrong') throw new HttpError(401, 'Wrong username or password');
     const { token, maxAgeSeconds } = auth.issueToken();
     reply.setCookie(SESSION_COOKIE, token, {
       path: '/',

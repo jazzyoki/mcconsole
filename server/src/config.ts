@@ -18,6 +18,18 @@ for (const candidate of ['.env', '../.env']) {
 const env = process.env;
 const here = path.dirname(fileURLToPath(import.meta.url));
 
+/**
+ * TRUST_PROXY: which proxies may report the client address in X-Forwarded-For. Unset: none, the peer address
+ * counts (right when nothing sits in front of MC Console). "loopback" fits `tailscale serve` on the same host.
+ * Also accepts addresses and CIDRs separated by commas, or "true" (trust any sender; not recommended).
+ */
+export function parseTrustProxy(value: string | undefined): boolean | string {
+  const v = value?.trim() ?? '';
+  if (v === '' || v === 'false') return false;
+  if (v === 'true') return true;
+  return v;
+}
+
 function num(value: string | undefined, fallback: number): number {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : fallback;
@@ -32,6 +44,7 @@ export const config = {
   adminPassword: env.ADMIN_PASSWORD ?? '',
   /** Set to true when MC Console is served over HTTPS (e.g. behind tailscale serve). */
   cookieSecure: env.COOKIE_SECURE === 'true',
+  trustProxy: parseTrustProxy(env.TRUST_PROXY),
   sessionDays: num(env.SESSION_DAYS, 7),
   /** How often each server is asked for its status over MSMP. */
   pollIntervalMs: num(env.POLL_INTERVAL_MS, 5000),
