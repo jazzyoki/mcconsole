@@ -314,6 +314,8 @@ export function registerRoutes(app: FastifyInstance, deps: { auth: Auth; store: 
         throw new HttpError(502, `Could not set ${key}: ${errorMessage(err)}${Object.keys(applied).length ? ` (already applied: ${Object.keys(applied).join(', ')})` : ''}`);
       }
     }
+    // The overview shows these two; update it now instead of at the next periodic refresh.
+    if ('motd' in applied || 'max_players' in applied) await c.refreshInfo();
     return { settings: applied };
   });
 

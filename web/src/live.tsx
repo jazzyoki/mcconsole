@@ -22,7 +22,14 @@ export function LiveProvider({ children }: { children: ReactNode }) {
     let retry: number | undefined;
     let disposed = false;
 
+    const close = () => {
+      window.clearTimeout(retry);
+      source?.close();
+      source = null;
+    };
+
     const open = () => {
+      close();
       source = new EventSource('/api/stream');
       source.onopen = () => setState((s) => ({ ...s, connected: true }));
       source.onmessage = (e: MessageEvent<string>) => {
@@ -39,11 +46,25 @@ export function LiveProvider({ children }: { children: ReactNode }) {
         }
       };
     };
+    // Browsers keep recently left pages alive for the Back button, and such a page would keep its stream open.
+    // Over HTTP/1.1 a browser opens only six connections per server, so a few of those block every other
+    // request. Close the stream when the page is hidden and reopen it (with a fresh snapshot) when it's back.
+    const onPageHide = () => {
+      close();
+      setState((s) => ({ ...s, connected: false }));
+    };
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted && !disposed) open();
+    };
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
+
     open();
     return () => {
       disposed = true;
-      window.clearTimeout(retry);
-      source?.close();
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
+      close();
     };
   }, []);
 

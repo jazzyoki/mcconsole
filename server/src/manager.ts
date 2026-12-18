@@ -166,6 +166,12 @@ class ServerConnection {
     }
   }
 
+  /** Re-reads max players and the MOTD right away, e.g. after they were changed in the Settings tab. */
+  async refreshInfo(): Promise<void> {
+    await this.refreshBasics();
+    this.update();
+  }
+
   /** Max players and MOTD for the overview; refreshed occasionally. */
   private async refreshBasics(): Promise<void> {
     const client = this.msmp;
