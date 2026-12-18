@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import type net from 'node:net';
+import net from 'node:net';
 import { after, describe, it } from 'node:test';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { Manager, parseStatus } from './manager.js';
+import { decodePackets, encodePacket } from './rcon.js';
 import type { StoredServer } from './store.js';
 
 const SECRET = 'a'.repeat(40);
@@ -96,5 +97,54 @@ describe('parseStatus', () => {
     for (const bad of [null, 'x', { players: {} }, { players: [null] }, { players: [{ id: 7 }] }, { started: 'yes' }, { version: 'x' }, { version: {} }]) {
       assert.equal(parseStatus(bad), undefined, JSON.stringify(bad));
     }
+  });
+});
+
+/** A fake RCON server (password "pw") that is slow to authenticate and tracks open and peak sockets. */
+function fakeRcon(authDelayMs: number): Promise<{ port: number; open: () => number; peak: () => number; close: () => void }> {
+  return new Promise((resolve) => {
+    let open = 0;
+    let peak = 0;
+    const server = net.createServer((sock) => {
+      open++;
+      peak = Math.max(peak, open);
+      sock.on('close', () => open--);
+      sock.on('error', () => undefined);
+      let buf = Buffer.alloc(0);
+      sock.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        const { packets, rest } = decodePackets(buf);
+        buf = rest;
+        for (const p of packets) {
+          if (p.type === 3) setTimeout(() => sock.write(encodePacket(p.body === 'pw' ? p.id : -1, 2, '')), authDelayMs);
+          else sock.write(encodePacket(p.id, 0, p.type === 2 ? `ran: ${p.body}` : 'Unknown request 0'));
+        }
+      });
+    });
+    server.listen(0, '127.0.0.1', () => {
+      resolve({ port: (server.address() as net.AddressInfo).port, open: () => open, peak: () => peak, close: () => server.close() });
+    });
+  });
+}
+
+describe('ServerConnection: RCON connections', async () => {
+  const rcon = await fakeRcon(150);
+  const manager = new Manager();
+  after(() => {
+    manager.stopAll();
+    rcon.close();
+  });
+
+  it('shares one connection between startup and concurrent commands, and closes it on stop', async () => {
+    manager.add(server({ id: 'srv-rcon', msmpPort: 1, rcon: { enabled: true, port: rcon.port, password: 'pw' } }));
+    const conn = manager.get('srv-rcon');
+    // Startup is still authenticating while these arrive.
+    const outputs = await Promise.all([conn.rconCommand('one'), conn.rconCommand('two')]);
+    assert.deepEqual(outputs, ['ran: one', 'ran: two']);
+    assert.equal(rcon.peak(), 1, 'more than one RCON connection was opened');
+    assert.equal(conn.summary.rcon.connected, true);
+
+    manager.remove('srv-rcon');
+    await waitFor(() => rcon.open() === 0, 3000, 'RCON sockets to close after stop');
   });
 });

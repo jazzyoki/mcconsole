@@ -74,6 +74,8 @@ class ServerConnection {
   readonly summary: ServerSummary;
   private msmp: MsmpClient | null = null;
   private rcon: RconClient | null = null;
+  /** The connection attempt in progress, shared by everyone who needs RCON meanwhile. */
+  private rconConnecting: Promise<RconClient | null> | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private msmpRetry: NodeJS.Timeout | null = null;
   private rconRetry: NodeJS.Timeout | null = null;
@@ -109,7 +111,7 @@ class ServerConnection {
 
   start(): void {
     void this.connectMsmp();
-    if (this.cfg.rcon.enabled) void this.connectRcon();
+    if (this.cfg.rcon.enabled) void this.ensureRcon();
   }
 
   stop(): void {
@@ -117,6 +119,7 @@ class ServerConnection {
     for (const t of [this.pollTimer, this.msmpRetry, this.rconRetry]) if (t) clearTimeout(t);
     this.msmp?.close();
     this.rcon?.close();
+    this.rcon = null;
   }
 
   // ---------- MSMP ----------
@@ -361,12 +364,28 @@ class ServerConnection {
 
   // ---------- RCON ----------
 
-  private async connectRcon(): Promise<void> {
-    if (this.stopped || !this.cfg.rcon.enabled) return;
+  /** Returns the authenticated RCON client, connecting first if needed. Concurrent callers share one attempt. */
+  private ensureRcon(): Promise<RconClient | null> {
+    if (this.rcon?.connected) return Promise.resolve(this.rcon);
+    this.rconConnecting ??= this.connectRcon().finally(() => {
+      this.rconConnecting = null;
+    });
+    return this.rconConnecting;
+  }
+
+  private async connectRcon(): Promise<RconClient | null> {
+    if (this.stopped || !this.cfg.rcon.enabled) return null;
+    if (this.rconRetry) {
+      clearTimeout(this.rconRetry);
+      this.rconRetry = null;
+    }
+    this.rcon?.close(); // a superseded client (it isn't connected, or we wouldn't be here)
     const client = new RconClient({ host: this.cfg.host, port: this.cfg.rcon.port, password: this.cfg.rcon.password });
     this.rcon = client;
+    // Events from a client we have since replaced or closed are ignored.
+    const current = () => !this.stopped && this.rcon === client;
     client.on('close', () => {
-      if (this.stopped) return;
+      if (!current()) return;
       this.summary.rcon.connected = false;
       this.summary.rcon.error = 'Connection lost';
       this.manager.addEvent(this, 'system', 'warn', 'RCON connection lost, retrying');
@@ -375,37 +394,44 @@ class ServerConnection {
     });
     try {
       await client.connect();
-      this.rconBackoff = RECONNECT_MIN_MS;
-      this.summary.rcon.connected = true;
-      this.summary.rcon.error = null;
-      this.update();
     } catch (err) {
-      if (this.stopped) return;
+      client.close();
+      if (!current()) return null;
       this.summary.rcon.connected = false;
       this.summary.rcon.error = errorMessage(err);
       this.update();
       // Wrong password: don't hammer the server, retry slowly.
       if (err instanceof RconError && err.kind === 'auth') this.rconBackoff = RECONNECT_MAX_MS;
       this.scheduleRconReconnect();
+      return null;
     }
+    if (!current()) {
+      client.close();
+      return null;
+    }
+    this.rconBackoff = RECONNECT_MIN_MS;
+    this.summary.rcon.connected = true;
+    this.summary.rcon.error = null;
+    this.update();
+    return client;
   }
 
   private scheduleRconReconnect(): void {
     if (this.stopped) return;
     if (this.rconRetry) clearTimeout(this.rconRetry);
-    this.rconRetry = setTimeout(() => void this.connectRcon(), this.rconBackoff);
+    this.rconRetry = setTimeout(() => {
+      this.rconRetry = null;
+      void this.ensureRcon();
+    }, this.rconBackoff);
     this.rconBackoff = Math.min(this.rconBackoff * 2, RECONNECT_MAX_MS);
   }
 
   async rconCommand(command: string): Promise<string> {
     if (!this.cfg.rcon.enabled) throw new HttpError(400, 'RCON is not set up for this server');
-    if (!this.rcon?.connected) {
-      if (this.rconRetry) clearTimeout(this.rconRetry);
-      await this.connectRcon();
-      if (!this.rcon?.connected) throw new HttpError(503, `RCON: ${this.summary.rcon.error ?? 'not connected'}`);
-    }
+    const client = await this.ensureRcon();
+    if (!client) throw new HttpError(503, `RCON: ${this.summary.rcon.error ?? 'not connected'}`);
     try {
-      const output = await this.rcon.command(command);
+      const output = await client.command(command);
       this.manager.addEvent(this, 'rcon', 'info', `> ${command.replace(/^\//, '')}`, output);
       return output;
     } catch (err) {
