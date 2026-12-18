@@ -8,7 +8,7 @@ Reviewed revision `7eb7dd1` for a private-network deployment. `npm run typecheck
 
 ## Status
 
-All findings are fixed, each with regression tests. One open question remains: the RCON reply to a command without output hasn't been checked on a real server (see Open questions).
+All findings are fixed, each with regression tests, and both open questions are answered.
 
 | Finding | State |
 | --- | --- |
@@ -348,5 +348,5 @@ Several quick actions have the identical accessible name “Run”, including a 
 
 ## Open questions
 
-- Which supported server versions and implementations have confirmed the RCON end marker and the expected response to a command with no visible output? The bundled fakes share the same assumption.
+- Which supported server versions and implementations have confirmed the RCON end marker and the expected response to a command with no visible output? The bundled fakes share the same assumption. **Checked** on Spigot 26.1.2 (raw frames, 2026-12-18): authentication answers with one type-2 frame; `list` answers with one type-0 frame and its text; `say`, which prints nothing, answers with one empty type-0 frame; the type-0 end marker gets `Unknown request 0`. The client relies on exactly this.
 - Should full console history be visible to every signed-in browser, or should command output belong only to the session that issued it? **Decided:** it stays shared. MC Console has one admin account, so every session is the same person, and a console shared between their browsers is the expected behaviour.
