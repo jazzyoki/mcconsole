@@ -124,15 +124,19 @@ export class RconClient extends EventEmitter {
       if (wasAuthed) this.emit('close');
     });
 
-    const authId = this.nextId++;
-    const reply = await this.waitFor(
-      (p) => p.type === TYPE_AUTH_RESPONSE && (p.id === authId || p.id === -1),
-      () => socket.write(encodePacket(authId, TYPE_AUTH, this.opts.password)),
-      timeoutMs,
-    );
-    if (reply.id === -1) {
+    try {
+      const authId = this.nextId++;
+      const reply = await this.waitFor(
+        (p) => p.type === TYPE_AUTH_RESPONSE && (p.id === authId || p.id === -1),
+        () => socket.write(encodePacket(authId, TYPE_AUTH, this.opts.password)),
+        timeoutMs,
+        'RCON did not answer the login in time',
+      );
+      if (reply.id === -1) throw new RconError('RCON authentication failed: check the password', 'auth');
+    } catch (err) {
+      // Never leave a half-open connection behind.
       socket.destroy();
-      throw new RconError('RCON authentication failed: check the password', 'auth');
+      throw err;
     }
     this.authed = true;
   }
@@ -152,7 +156,7 @@ export class RconClient extends EventEmitter {
 
   private async runCommand(cmd: string): Promise<string> {
     const socket = this.socket;
-    if (!socket || !this.authed) throw new RconError('Not connected', 'closed');
+    if (!socket || !this.connected) throw new RconError('Not connected', 'closed');
     const text = cmd.replace(/^\//, '').trim();
     if (!text) throw new RconError('Empty command', 'input');
     if (Buffer.byteLength(text, 'utf8') > MAX_COMMAND_BYTES) throw new RconError(`Command too long (max ${MAX_COMMAND_BYTES} bytes)`, 'input');
@@ -172,11 +176,17 @@ export class RconClient extends EventEmitter {
         socket.write(encodePacket(terminatorId, TYPE_RESPONSE, ''));
       },
       this.opts.timeoutMs ?? 10000,
+      // The connection is dropped after a timeout (see waitFor). Don't retry automatically: it may have run.
+      'RCON did not answer in time. The command may or may not have run',
     );
     return stripFormatting(parts.join(''));
   }
 
-  private waitFor(match: (p: Packet) => boolean, send: () => void, timeoutMs: number): Promise<Packet> {
+  /**
+   * Sends a request and waits for the packet that `match` accepts. On a timeout the socket is destroyed: the
+   * connection's state is unknown, and late replies must not be mistaken for answers to later requests.
+   */
+  private waitFor(match: (p: Packet) => boolean, send: () => void, timeoutMs: number, timeoutMessage: string): Promise<Packet> {
     return new Promise<Packet>((resolve, reject) => {
       const socket = this.socket;
       if (!socket) {
@@ -190,7 +200,8 @@ export class RconClient extends EventEmitter {
       };
       const timer = setTimeout(() => {
         cleanup();
-        reject(new RconError('RCON request timed out', 'timeout'));
+        socket.destroy();
+        reject(new RconError(timeoutMessage, 'timeout'));
       }, timeoutMs);
       const onClose = () => {
         cleanup();

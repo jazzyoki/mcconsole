@@ -77,6 +77,62 @@ describe('RconClient', async () => {
   });
 });
 
+/** A TCP server that authenticates (or not) but never answers commands. Counts open sockets. */
+function silentRconServer(answerAuth: boolean): Promise<{ port: number; open: () => number; close: () => void }> {
+  return new Promise((resolve) => {
+    let open = 0;
+    const server = net.createServer((sock) => {
+      open++;
+      sock.on('close', () => open--);
+      sock.on('error', () => undefined);
+      let buf = Buffer.alloc(0);
+      sock.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        const { packets, rest } = decodePackets(buf);
+        buf = rest;
+        for (const p of packets) if (p.type === 3 && answerAuth) sock.write(encodePacket(p.id, 2, ''));
+      });
+    });
+    server.listen(0, '127.0.0.1', () => {
+      resolve({ port: (server.address() as net.AddressInfo).port, open: () => open, close: () => server.close() });
+    });
+  });
+}
+
+const settle = async (check: () => boolean) => {
+  for (let i = 0; i < 100 && !check(); i++) await new Promise((r) => setTimeout(r, 20));
+};
+
+describe('RconClient timeouts', () => {
+  it('closes the socket when the server never answers authentication', async () => {
+    const srv = await silentRconServer(false);
+    try {
+      const client = new RconClient({ host: '127.0.0.1', port: srv.port, password: 'pw', timeoutMs: 200 });
+      await assert.rejects(client.connect(), (err: unknown) => err instanceof RconError && err.kind === 'timeout');
+      await settle(() => srv.open() === 0);
+      assert.equal(srv.open(), 0, 'socket left open after the auth timeout');
+    } finally {
+      srv.close();
+    }
+  });
+
+  it('drops the connection when a command gets no answer', async () => {
+    const srv = await silentRconServer(true);
+    try {
+      const client = new RconClient({ host: '127.0.0.1', port: srv.port, password: 'pw', timeoutMs: 200 });
+      await client.connect();
+      const closed = new Promise<void>((r) => client.once('close', () => r()));
+      await assert.rejects(client.command('list'), (err: unknown) => err instanceof RconError && err.kind === 'timeout' && /may/.test(err.message));
+      assert.equal(client.connected, false, 'still reported as connected after a timeout');
+      await closed;
+      await settle(() => srv.open() === 0);
+      assert.equal(srv.open(), 0);
+    } finally {
+      srv.close();
+    }
+  });
+});
+
 describe('MsmpClient', async () => {
   const secret = 'a'.repeat(40);
   const wss = new WebSocketServer({
