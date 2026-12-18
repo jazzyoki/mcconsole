@@ -103,21 +103,7 @@ function message(text: unknown, max = 512): { literal: string } {
 }
 
 export function registerRoutes(app: FastifyInstance, deps: { auth: Auth; store: ServerStore; manager: Manager }): void {
-  const { auth, store, manager } = deps;
-
-  // ---------- auth guard ----------
-  app.addHook('onRequest', async (req: FastifyRequest, reply: FastifyReply) => {
-    const url = req.url.split('?')[0] ?? '';
-    if (!url.startsWith('/api/')) return;
-    if (url === '/api/auth/login' || url === '/api/health') return;
-    if (!auth.verifyToken(req.cookies[SESSION_COOKIE])) {
-      return reply.code(401).send({ error: 'Not logged in' });
-    }
-    // CSRF: cross-site forms can't set custom headers.
-    if (req.method !== 'GET' && req.headers['x-mcconsole'] !== '1') {
-      return reply.code(403).send({ error: 'Missing x-mcconsole header' });
-    }
-  });
+  const { auth } = deps;
 
   app.setErrorHandler((err: unknown, req, reply) => {
     if (err instanceof HttpError) return reply.code(err.status).send({ error: err.message });
@@ -151,6 +137,25 @@ export function registerRoutes(app: FastifyInstance, deps: { auth: Auth; store: 
     reply.clearCookie(SESSION_COOKIE, { path: '/' });
     return { ok: true };
   });
+
+  // Everything else needs a session. The check is a hook of this plugin, so it runs for every route
+  // registered inside it, however the request spelled the URL (the router decodes it, req.url doesn't).
+  void app.register(async (api) => {
+    api.addHook('onRequest', async (req: FastifyRequest, reply: FastifyReply) => {
+      if (!auth.verifyToken(req.cookies[SESSION_COOKIE])) {
+        return reply.code(401).send({ error: 'Not logged in' });
+      }
+      // CSRF: cross-site forms can't set custom headers.
+      if (req.method !== 'GET' && req.method !== 'HEAD' && req.headers['x-mcconsole'] !== '1') {
+        return reply.code(403).send({ error: 'Missing x-mcconsole header' });
+      }
+    });
+    protectedRoutes(api, deps);
+  });
+}
+
+function protectedRoutes(app: FastifyInstance, deps: { store: ServerStore; manager: Manager }): void {
+  const { store, manager } = deps;
 
   app.get('/api/auth/me', async () => ({ username: config.adminUsername }));
 
