@@ -59,7 +59,8 @@ export default function ConsoleTab({ server }: { server: ServerSummary }) {
     setStorageFailed(!storeSaved(server.id, saved));
   }, [saved, server.id]);
 
-  const run = async (cmd: string) => {
+  /** Runs a command. `fromInput`: it was typed in the input, which is cleared if it still holds that command. */
+  const run = async (cmd: string, fromInput: boolean) => {
     const text = cmd.trim();
     if (!text) return;
     setRunning(true);
@@ -67,7 +68,8 @@ export default function ConsoleTab({ server }: { server: ServerSummary }) {
     setHistoryPos(-1);
     try {
       await api.post(`/servers/${server.id}/rcon`, { command: text });
-      setCommand('');
+      // Whatever was typed while the command ran is a new draft: keep it.
+      if (fromInput) setCommand((current) => (current === cmd ? '' : current));
     } catch (err) {
       notify(errorText(err), 'error');
     } finally {
@@ -89,21 +91,28 @@ export default function ConsoleTab({ server }: { server: ServerSummary }) {
     }
   };
 
-  const action = async (key: string, fn: () => Promise<unknown>, done: string) => {
+  /** Runs an action and says how it went; true if it succeeded. */
+  const action = async (key: string, fn: () => Promise<unknown>, done: string): Promise<boolean> => {
     setBusy(key);
     try {
       await fn();
       notify(done);
+      return true;
     } catch (err) {
       notify(errorText(err), 'error');
+      return false;
     } finally {
       setBusy(null);
     }
   };
 
-  const broadcast = (e: FormEvent) => {
+  const broadcast = async (e: FormEvent) => {
     e.preventDefault();
-    void action('broadcast', () => api.post(`/servers/${server.id}/message`, { message, overlay }), 'Message sent').then(() => setMessage(''));
+    const sent = message;
+    // A failed send keeps the message for another try; an edit made meanwhile is kept too.
+    if (await action('broadcast', () => api.post(`/servers/${server.id}/message`, { message: sent, overlay }), 'Message sent')) {
+      setMessage((current) => (current === sent ? '' : current));
+    }
   };
 
   const stop = () => {
@@ -157,7 +166,7 @@ export default function ConsoleTab({ server }: { server: ServerSummary }) {
               className="console-input"
               onSubmit={(e) => {
                 e.preventDefault();
-                void run(command);
+                void run(command, true);
               }}
             >
               <span aria-hidden="true" className="mono" style={{ alignSelf: 'center', color: 'var(--green)' }}>
@@ -183,7 +192,7 @@ export default function ConsoleTab({ server }: { server: ServerSummary }) {
               </span>
               {saved.map((c) => (
                 <span key={c} style={{ display: 'inline-flex' }}>
-                  <button type="button" className="btn" disabled={running} onClick={() => void run(c)} title={`Run "${c}"`}>
+                  <button type="button" className="btn" disabled={running} onClick={() => void run(c, false)} title={`Run "${c}"`}>
                     {c}
                   </button>
                   <button type="button" className="btn remove" aria-label={`Remove saved command ${c}`} onClick={() => setSaved((s) => s.filter((x) => x !== c))}>
@@ -209,7 +218,7 @@ export default function ConsoleTab({ server }: { server: ServerSummary }) {
       </section>
 
       <div className="grid-auto" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))' }}>
-        <form className="panel stack" style={{ gap: 14 }} onSubmit={broadcast}>
+        <form className="panel stack" style={{ gap: 14 }} onSubmit={(e) => void broadcast(e)}>
           <div>
             <h2 className="panel-title">Broadcast message</h2>
             <div className="key" style={{ marginTop: 2 }}>
