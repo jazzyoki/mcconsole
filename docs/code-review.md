@@ -17,7 +17,18 @@ Reviewed revision `7eb7dd1` for a private-network deployment. `npm run typecheck
 | H4 | Fixed in `0bb67d6` |
 | H5 | Fixed in `6a6bba5` |
 | H6 | Fixed in `2a67c56` |
-| M1–M18, L1–L4 | Open |
+| M1, M2 | Fixed in `df2a1ad` |
+| M3 | Fixed in `362b6fe` |
+| M4 | Fixed in `a4c05e4` |
+| M5, M6 | Fixed in `05f19bd` |
+| M7, M8 | Fixed in `35e6ee7` |
+| M9 | Fixed in `a4c05e4`, `df2a1ad` and `35e6ee7` |
+| M10 | Fixed in `d27266e` |
+| M11 | Fixed in `c2fd0a8` |
+| M12 | Fixed in `df2a1ad`; console history stays shared (see the open questions) |
+| M13–M17 | Fixed in `e3d44ab` |
+| M18 | Fixed in `a4c05e4`, `362b6fe`, `df2a1ad`, `35e6ee7` and `f2af11b` |
+| L1–L4 | Open |
 
 Each fix comes with tests that fail without it. The line references below are for the reviewed revision `7eb7dd1`.
 
@@ -105,6 +116,8 @@ A failed status RPC other than a timeout is silently discarded. After a successf
 
 **Fix** — Track status freshness separately from WebSocket state. Surface every failed poll, give stale data precedence over “Starting”, clear errors on valid responses and reconnect with backoff after repeated transport timeouts. Keep permanent RPC errors visible without a tight reconnect loop.
 
+**Status** — Fixed in `df2a1ad`. Every failed poll shows as degraded with its reason, ahead of “Starting”, and a valid status clears it. Three status timeouts in a row reopen the connection; RPC errors keep the normal poll interval.
+
 ### M2. A stopped connection can republish a deleted server
 
 `server/src/manager.ts:79–84,152–184,367–372,394–405` · `web/src/live.tsx:78–83`
@@ -112,6 +125,8 @@ A failed status RPC other than a timeout is silently discarded. After a successf
 During a basics refresh, `stop()` rejects pending calls. `Promise.allSettled` still completes, so the old poll or `refreshInfo()` can call `update()` after `remove()` broadcasts removal. The browser unconditionally inserts the old summary again. It can remain until a fresh snapshot. Replacement has the same race with the new summary.
 
 **Fix** — Check ownership after awaits and before publishing. Have the manager drop summaries and events unless the current map entry is the originating connection. Test removal and replacement during a delayed settings read.
+
+**Status** — Fixed in `df2a1ad`. Connections check that their client is still current after each await, and the manager publishes summaries and events only from the connection it holds.
 
 ### M3. An incomplete JSON-RPC reply can signal success
 
@@ -121,6 +136,8 @@ Any matching numeric ID consumes the pending call. The client never checks the v
 
 **Fix** — Classify requests and notifications separately, then validate the [JSON-RPC response](https://www.jsonrpc.org/specification#response_object) before settling a call. Reject malformed replies with a protocol error. Distinguish an explicit null result from an absent field and validate method-specific data.
 
+**Status** — Fixed in `362b6fe`. Replies are validated before a call settles: malformed replies reject with a protocol error, unknown, duplicate and late IDs are dropped, and requests from the server are ignored.
+
 ### M4. RCON accepts corrupt frames and incomplete command output
 
 `server/src/rcon.ts:47–61,107–115,160–176`
@@ -128,6 +145,8 @@ Any matching numeric ID consumes the pending call. The client never checks the v
 The decoder discards the last two bytes without checking for NULs. The command matcher checks IDs alone. In memory, a frame with two invalid trailing bytes decoded successfully, and a terminator with no command response resolved to an empty string. Lost output can therefore look like a successful quiet command.
 
 **Fix** — Validate both terminators and expected response types. Distinguish an empty response frame from a missing response, verify the end marker against supported peers and close on framing errors. Preserve buffering of partial frames.
+
+**Status** — Fixed in `a4c05e4`. Frames need a sane length and both end bytes; a corrupt frame closes the connection. A command needs a response frame of the response type before the end marker. Test fixtures build RCON bytes independently of the client codec.
 
 ### M5. Failed saves leave the store and manager inconsistent
 
@@ -137,6 +156,8 @@ All three mutations change `this.servers` before the temporary write and rename,
 
 **Fix** — Build a candidate array, write and rename it, then publish it in memory. On failure retain the previous array and safely clean up the temporary file. Test write and rename failures independently.
 
+**Status** — Fixed in `05f19bd`. The store writes and renames a new array before it replaces the one in memory, removes the temporary file on failure and reports the failure as a 500.
+
 ### M6. Invalid request types can change connection security
 
 `server/src/store.ts:36–74` · `server/src/routes.ts:55–68,180–181,274–279,383–386` · `server/src/msmp.ts:62`
@@ -144,6 +165,8 @@ All three mutations change `this.servers` before the temporary write and rename,
 Type assertions do not validate JSON. A string `"false"` for `msmpTlsInsecure` is truthy and disables certificate verification. The same value enables RCON through `Boolean`. Non-string secrets or non-array player lists can cause a 500. The IP regular expression also accepts out-of-range octets and bare hexadecimal text as addresses.
 
 **Fix** — Add strict route schemas with coercion disabled for these bodies. Validate booleans, strings, arrays and per-setting ranges before use. Use `net.isIP` for bans and validate hostnames separately. Return 400 before persistence or network calls.
+
+**Status** — Fixed in `05f19bd`. Request bodies are checked for type and range without coercion and rejected with 400 before anything is saved or sent. Bans use `net.isIP`; host names are validated separately.
 
 ### M7. Live streams outlast session expiry and logout
 
@@ -153,6 +176,8 @@ The session is checked only when opening the stream. A dashboard left open past 
 
 **Fix** — End streams at the verified token deadline and release subscriptions. Associate streams with a session identifier so logout can end related streams. If logout must also invalidate copied tokens, track revocation until expiry.
 
+**Status** — Fixed in `35e6ee7`. A stream ends at its session's expiry and when that session logs out; logout also revokes the token until it would have expired.
+
 ### M8. An open event stream can block graceful shutdown
 
 `server/src/index.ts:48–54` · `server/src/routes.ts:158–174` · `server/src/manager.ts:407–409`
@@ -160,6 +185,8 @@ The session is checked only when opening the stream. A dashboard left open past 
 Shutdown stops Minecraft connections and awaits `app.close()`. A hijacked SSE response remains active with its heartbeat, and there is no server-side end path. With a dashboard open, [HTTP server shutdown](https://nodejs.org/api/http.html#serverclosecallback) can wait for the viewer to disconnect until the process supervisor forcibly stops it.
 
 **Fix** — Track active responses. Before awaiting close, stop admitting streams, clear timers, unsubscribe and end each response. Share idempotent cleanup with the response close handler and bound the drain time.
+
+**Status** — Fixed in `35e6ee7`. Shutdown stops accepting streams and ends the open ones before the server closes, and the process exits after at most 5 seconds.
 
 ### M9. Large replies and slow stream readers can exhaust memory
 
@@ -169,6 +196,8 @@ The packet limit does not bound total command output. A verbose peer can send ma
 
 **Fix** — Bound bytes per command, retained history and snapshot. Signal truncation explicitly. Pause or disconnect clients exceeding a small write budget and let them resynchronize from a bounded snapshot.
 
+**Status** — Fixed in `a4c05e4` (RCON output is capped at 256 KB and says so), `df2a1ad` (event text, details, history and snapshots have byte limits) and `35e6ee7` (a stream reader more than 4 MB behind is dropped and resynchronizes from a snapshot).
+
 ### M10. Compose listens beyond the tailnet by default
 
 `docker-compose.yml:16–31` · `server/src/config.ts:26–34` · `Dockerfile:33` · `README.md:280–288`
@@ -176,6 +205,8 @@ The packet limit does not bound total command output. A verbose peer can send ma
 With [host networking](https://docs.docker.com/engine/network/drivers/host/), the default `0.0.0.0` HTTP listener also binds LAN and other host IPv4 interfaces. Compose does not pass `HOST` through. Enabling HTTPS through Serve and setting the cookie flag leaves the direct HTTP listener in place. On a host without matching firewall rules, clients outside the tailnet can reach the login page.
 
 **Fix** — Expose a bind-address option in Compose. Document loopback for Serve and an explicit tailnet address or firewall restriction for direct access. Adapt the loopback health check if binding exclusively to another address.
+
+**Status** — Fixed in `d27266e`. Compose takes a `HOST` bind address, the README explains loopback behind `tailscale serve` and the tailnet IP for direct access, and the health check follows `HOST`.
 
 ### M11. Enabling TLS defaults to unchecked certificates
 
@@ -185,6 +216,8 @@ The add dialog starts with `msmpTlsInsecure` enabled. Turning on TLS leaves that
 
 **Fix** — Default to verification, explain the full effect of opting out, and support a trusted private CA or pinned certificate for self-signed deployments.
 
+**Status** — Fixed in `c2fd0a8`. New servers verify certificates. A self-signed certificate can be pinned by its SHA-256 fingerprint, which the connection test shows with a “Trust this certificate” button. The client checks the certificate before it sends the request with the secret. Skipping the check remains possible, labelled with its effect.
+
 ### M12. Raw diagnostics and commands can disclose secrets to other viewers
 
 `server/src/msmp.ts:76–83,141–144` · `server/src/manager.ts:99–108,286–293,342–344,426–439` · `server/src/routes.ts:167–169,224–225,247–249`
@@ -192,6 +225,8 @@ The add dialog starts with `msmpTlsInsecure` enabled. Turning on TLS leaves that
 Peer-controlled close reasons and RPC error details flow into summaries or HTTP errors. If a peer echoes a credential in an error, the browser receives it despite the redacted configuration view. Separately, a plugin command containing a private token and its output enter shared event history and future snapshots. Clearing the console only filters one view. No actual credential echo was observed.
 
 **Fix** — Map protocol errors to safe messages, strip configured secrets before display or logging, and keep sensitive command arguments and output out of shared history. Return private output only to the caller and publish minimal activity metadata.
+
+**Status** — Fixed in `df2a1ad`. Configured secrets are removed from events, errors and command output, and peer-supplied error text is cleaned and shortened. Command arguments and output stay in the shared history: MC Console has a single admin account, so every signed-in browser belongs to the same person (see the open questions). A token typed into a command is visible in that history, like in the server console.
 
 ### M13. The login screen can falsely imply logout succeeded
 
@@ -201,6 +236,8 @@ The client suppresses every logout error and switches to the login form. If the 
 
 **Fix** — Treat confirmed logout and an already expired session as success. On network or server failure, hide sensitive content, warn that logout is incomplete and provide a retry.
 
+**Status** — Fixed in `e3d44ab`. Only a confirmed logout or a 401 shows the login screen. Otherwise the console is hidden, the page says the logout didn't finish, and offers to try again.
+
 ### M14. Live updates pull focus out of the server editor
 
 `web/src/components/ServerDialog.tsx:46–53,104–105` · `web/src/pages/Overview.tsx:18–22,165–171` · `web/src/pages/ServerDetail.tsx:29–31,154–162`
@@ -208,6 +245,8 @@ The client suppresses every logout error and switches to the login form. If the 
 The focus effect depends on `onClose`, which both parents recreate on each render. A live update while typing a password moves focus back to Display name. Subsequent characters can become visible there and be saved in the public-facing summary for logged-in viewers. The modal also allows keyboard focus to escape to background controls.
 
 **Fix** — Focus once on mount, handle Escape separately and restore focus on close. Use a native modal dialog or implement [modal keyboard behavior](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/). Test typing through several live updates.
+
+**Status** — Fixed in `e3d44ab`. The dialog focuses its first field once, keeps Tab and Shift+Tab inside, brings outside focus back and restores the focus on close. A test re-renders the page with a new `onClose` while typing.
 
 ### M15. A connection test can validate the wrong form values
 
@@ -217,6 +256,8 @@ The form remains editable during a test. Editing clears the displayed result, bu
 
 **Fix** — Tie the result to a form revision and ignore stale completions, including errors. Alternatively disable the tested fields while the request is pending.
 
+**Status** — Fixed in `e3d44ab`. Each edit bumps a form revision; a result or error for an older revision is dropped.
+
 ### M16. Game rule edits can silently apply zero or display a rejected value
 
 `web/src/tabs/GameRulesTab.tsx:11–23,47–50,61–78`
@@ -225,6 +266,8 @@ Clearing an integer field and tabbing away converts the empty string to zero and
 
 **Fix** — Reject blank drafts before conversion, restore the confirmed value on failure and track pending changes per rule. Test blank input, failed saves and overlapping edits with reversed completion order.
 
+**Status** — Fixed in `e3d44ab`. Blank and invalid entries go back to the current value, a refused change shows the confirmed value again, pending saves are tracked per rule, and Enter followed by blur saves once.
+
 ### M17. Browser storage failures can break the console tab
 
 `web/src/tabs/ConsoleTab.tsx:11–17,28,43–45,169–179` · `web/src/main.tsx:8–16`
@@ -232,6 +275,8 @@ Clearing an integer field and tabbing away converts the empty string to zero and
 Loading saved commands catches storage errors, but the mount effect immediately writes them back without a guard. A browser denying storage or a full quota can throw during the effect. Valid JSON of the wrong shape can also fail at `saved.map`. There is no enclosing React error boundary in the app shell.
 
 **Fix** — Validate an array of strings and guard writes as well as reads. Keep an in-memory list when persistence fails and show a non-blocking warning.
+
+**Status** — Fixed in `e3d44ab`. Stored commands are used only as an array of strings, writes are guarded, the list works in memory with a short notice when storage fails, and an error boundary replaces a blank page with a reload button.
 
 ### M18. Protocol tests miss failure recovery and independent wire fixtures
 
@@ -244,6 +289,8 @@ The fake RCON peer shares the client codec and always terminates commands. The M
 - Decode independently constructed RCON bytes with split headers, coalesced packets, corrupt lengths and missing terminators. Assert teardown on silent authentication, mid-command close and timeout with queued commands.
 - Return concurrent MSMP results in reverse order and in batches with notifications. Cover unknown, duplicate, malformed and late IDs, close with several calls pending, and a successful call after timeout. Assert each promise settles once.
 - Exercise manager retries, stopped connections and recovery with controlled timers. Close fake peers in test cleanup even when assertions fail. Add a test typecheck and separate Fastify tests for session, CSRF and stream lifetime.
+
+**Status** — Fixed across `a4c05e4` (independent RCON fixtures and failure cases, test typecheck), `362b6fe` (MSMP reply order, batches, malformed, late and duplicate replies, close with pending calls, a call after a timeout), `df2a1ad` (manager retries, stopped and replaced connections), `35e6ee7` (session and stream lifetime) and `f2af11b` (the Compose smoke test uses the cookie on protected routes, including an encoded spelling, and checks the CSRF header and logout). `e3d44ab` adds component tests for the web app.
 
 ## Low
 
@@ -289,4 +336,4 @@ Several quick actions have the identical accessible name “Run”, including a 
 ## Open questions
 
 - Which supported server versions and implementations have confirmed the RCON end marker and the expected response to a command with no visible output? The bundled fakes share the same assumption.
-- Should full console history be visible to every signed-in browser, or should command output belong only to the session that issued it?
+- Should full console history be visible to every signed-in browser, or should command output belong only to the session that issued it? **Decided:** it stays shared. MC Console has one admin account, so every session is the same person, and a console shared between their browsers is the expected behaviour.
