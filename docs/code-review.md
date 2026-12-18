@@ -8,6 +8,8 @@ Reviewed revision `7eb7dd1` for a private-network deployment. `npm run typecheck
 
 ## Status
 
+All findings are fixed, each with regression tests. One open question remains: the RCON reply to a command without output hasn't been checked on a real server (see Open questions).
+
 | Finding | State |
 | --- | --- |
 | C1 | Fixed in `e2ec797` |
@@ -28,7 +30,10 @@ Reviewed revision `7eb7dd1` for a private-network deployment. `npm run typecheck
 | M12 | Fixed in `df2a1ad`; console history stays shared (see the open questions) |
 | M13–M17 | Fixed in `e3d44ab` |
 | M18 | Fixed in `a4c05e4`, `362b6fe`, `df2a1ad`, `35e6ee7` and `f2af11b` |
-| L1–L4 | Open |
+| L1 | Fixed in `a114dd9` |
+| L2 | Fixed in `585a5dd` |
+| L3 | Fixed in `b4e3abf` |
+| L4 | Fixed in `9e89a42` |
 
 Each fix comes with tests that fail without it. The line references below are for the reviewed revision `7eb7dd1`.
 
@@ -302,6 +307,8 @@ Both listeners omit the host although the startup text advertises loopback. A de
 
 **Fix** — Bind both listeners explicitly to loopback by default and print only addresses and authentication status. Keep mock credentials distinct from real ones.
 
+**Status** — Fixed in `a114dd9`. Both listeners bind to `MOCK_HOST`, `127.0.0.1` by default. The startup lines show the documented default credentials and only “set by MOCK_SECRET” for custom ones; the README asks not to reuse a real server's credentials for the mock. A test starts the mock on free ports and connects with the real clients.
+
 ### L2. Broadcast errors and delayed replies erase drafts
 
 `web/src/tabs/ConsoleTab.tsx:47–60,77–92,151–161,203–209`
@@ -309,6 +316,8 @@ Both listeners omit the host although the startup text advertises loopback. A de
 The action helper catches errors, so the broadcast continuation clears the text even after a failed send. A successful command also clears whatever is in the input when the reply arrives. Typing a second command during the wait, or running a saved command with an existing draft, loses that draft.
 
 **Fix** — Return an explicit success result. Clear only the submitted draft if it is still current, and leave the input alone when running a saved command.
+
+**Status** — Fixed in `585a5dd`. The action helper returns whether it succeeded. A failed broadcast keeps its message, a successful command or broadcast clears the input only if it still holds what was sent, and saved commands leave the draft alone.
 
 ### L3. Missing access data labels operators as ordinary players
 
@@ -318,6 +327,8 @@ An access-list failure becomes an empty operator set. If one of the four access 
 
 **Fix** — Display an unknown role while loading or on failure, offer retry and fetch operators independently where possible. Match UUIDs first and fall back to a normalized name when one ID is absent.
 
+**Status** — Fixed in `b4e3abf`. The players tab loads only the operator list, from a new `/api/servers/:id/operators` route. Roles read “Unknown” while it loads or after it failed, with a Retry button. Matching compares UUIDs when both sides have one, names otherwise.
+
 ### L4. Repeated action buttons and tabs lack keyboard context
 
 `web/src/tabs/ConsoleTab.tsx:219–222,233–243` · `web/src/pages/ServerDetail.tsx:136–152`
@@ -325,6 +336,8 @@ An access-list failure becomes an empty operator set. If one of the four access 
 Several quick actions have the identical accessible name “Run”, including a world save and a mass kick. A screen-reader button list cannot distinguish them. The tablist also lacks arrow-key navigation and a programmatic link between the selected tab and panel.
 
 **Fix** — Include the action title in each button's accessible name. Implement roving focus and arrow keys, connect tabs and panels with IDs and ARIA attributes, or use ordinary navigation links.
+
+**Status** — Fixed in `9e89a42`. Quick actions are named after their action (“Run: Save world”, “Stop server”), and the player list's Kick and Ban buttons name the player. The section tabs follow the WAI-ARIA tabs pattern: roving focus, arrow keys, Home and End, and `aria-controls`/`aria-labelledby` between tabs and panel.
 
 ## What works well
 
