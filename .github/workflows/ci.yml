@@ -33,7 +33,23 @@ jobs:
       ADMIN_PASSWORD: ci-password-123
     steps:
       - uses: actions/checkout@v7
+      - name: Add local files that must stay out of the image
+        run: |
+          mkdir -p server/data web/data
+          echo '{"canary": true}' > server/data/servers.json
+          echo 'ADMIN_PASSWORD=canary' > server/.env
+          echo 'VITE_CANARY=1' > web/.env.local
+          echo 'canary' > server/npm-debug.log
       - uses: docker/setup-buildx-action@v4
+      - name: Build the build stage
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: build
+          push: false
+          load: true
+          tags: mcconsole:build
+          cache-from: type=gha
       - uses: docker/build-push-action@v7
         with:
           context: .
@@ -42,6 +58,14 @@ jobs:
           tags: mcconsole:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Local files are not in the build or the image
+        run: |
+          for image in mcconsole:build mcconsole:latest; do
+            docker run --rm --entrypoint sh "$image" -c '
+              for f in server/data web/data server/.env web/.env.local server/npm-debug.log; do
+                if [ -e "/app/$f" ]; then echo "/app/$f is in the image"; exit 1; fi
+              done'
+          done
       - name: Compose refuses to start without ADMIN_PASSWORD
         run: |
           if env -u ADMIN_PASSWORD docker compose config -q 2>err.txt; then

@@ -6,9 +6,13 @@ COPY shared/package.json shared/
 COPY server/package.json server/
 COPY web/package.json web/
 RUN npm ci
-COPY shared shared
-COPY server server
-COPY web web
+# Only the sources: never local data, .env files or other leftovers (see also .dockerignore).
+COPY shared/index.d.ts shared/
+COPY server/tsconfig.json server/
+COPY server/src server/src
+COPY web/index.html web/tsconfig.json web/vite.config.ts web/
+COPY web/public web/public
+COPY web/src web/src
 RUN npm run build
 
 # ---------- runtime ----------
@@ -23,7 +27,6 @@ COPY shared/package.json shared/
 COPY server/package.json server/
 COPY web/package.json web/
 RUN npm ci --omit=dev && npm cache clean --force
-COPY shared shared
 COPY --from=build /app/server/dist server/dist
 COPY --from=build /app/web/dist web/dist
 RUN mkdir -p /data && chown node:node /data

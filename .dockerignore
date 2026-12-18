@@ -1,7 +1,9 @@
-node_modules
+# Keep local state and secrets out of the build context.
+.git
 **/node_modules
 **/dist
-data
-.env
-.git
-*.log
+**/data
+**/.env
+**/.env.*
+**/*.log
+docs
