@@ -227,8 +227,10 @@ class ServerConnection {
       client.call('minecraft:serversettings/max_players'),
       client.call('minecraft:serversettings/motd'),
     ]);
-    if (max.status === 'fulfilled') this.summary.maxPlayers = Number(unwrap(max.value, 'max'));
-    if (motd.status === 'fulfilled') this.summary.motd = String(unwrap(motd.value, 'message') ?? '');
+    const maxValue = max.status === 'fulfilled' ? unwrap(max.value, 'max') : undefined;
+    const motdValue = motd.status === 'fulfilled' ? unwrap(motd.value, 'message') : undefined;
+    if (Number.isInteger(maxValue)) this.summary.maxPlayers = maxValue as number;
+    if (typeof motdValue === 'string') this.summary.motd = motdValue;
   }
 
   /** Applies a server/status result. Validates all of it first; returns false (and changes nothing) if malformed. */

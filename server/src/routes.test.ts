@@ -3,11 +3,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import type { ConnectionTestResult } from '@mcconsole/shared';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from './app.js';
 import { Auth, SESSION_COOKIE } from './auth.js';
 import { Manager } from './manager.js';
 import { ServerStore } from './store.js';
+import { SECRET, fakeMsmp } from './testing/fakes.js';
 
 const PASSWORD = 'test-password-123';
 
@@ -108,4 +110,34 @@ describe('Saved credentials', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+describe('Connection test', () => {
+  for (const [what, answer, error] of [
+    ['a status that is not a status', { result: { started: true, players: {} } }, /invalid status/],
+    ['a reply without result or error', {}, /Malformed reply/],
+  ] as const) {
+    it(`fails on ${what}`, async () => {
+      const fake = await fakeMsmp((req, ws) => ws.send(JSON.stringify({ jsonrpc: '2.0', id: req.id, ...answer })));
+      const { app, dir, manager } = await testApp();
+      try {
+        const cookie = await login(app);
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/servers/test',
+          headers: { cookie, 'x-mcconsole': '1' },
+          payload: { name: 'S', host: '127.0.0.1', msmpPort: fake.port, msmpSecret: SECRET, msmpTls: false, msmpTlsInsecure: false, rconEnabled: false, rconPort: 25575 },
+        });
+        assert.equal(res.statusCode, 200);
+        const result = res.json<ConnectionTestResult>();
+        assert.equal(result.msmp.ok, false);
+        assert.match(result.msmp.error ?? '', error);
+      } finally {
+        manager.stopAll();
+        await app.close();
+        await fake.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
 });

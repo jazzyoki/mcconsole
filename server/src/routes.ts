@@ -17,8 +17,8 @@ import { performance } from 'node:perf_hooks';
 import { SESSION_COOKIE, type Auth } from './auth.js';
 import { config } from './config.js';
 import { errorMessage, HttpError } from './errors.js';
-import type { Manager } from './manager.js';
-import { MsmpClient, unwrap } from './msmp.js';
+import { parseStatus, toPlayer, type Manager } from './manager.js';
+import { MsmpClient, MsmpError, unwrap } from './msmp.js';
 import { RconClient } from './rcon.js';
 import { buildConfig, toView, type ServerStore } from './store.js';
 
@@ -79,13 +79,65 @@ function coerceSetting(key: string, value: unknown): SettingValue {
   }
 }
 
-/** Before API 2.0.0 game rule values were strings; normalize to boolean/integer. */
-function normalizeRule(raw: { key?: string; type?: string; value?: unknown }): GameRule {
-  let value = raw.value;
+/** True if a value the server sent for a setting has the setting's type. */
+function validSetting(key: string, value: unknown): value is SettingValue {
+  switch (SETTINGS[key]?.type) {
+    case 'boolean':
+      return typeof value === 'boolean';
+    case 'integer':
+      return Number.isInteger(value);
+    case undefined:
+      return false;
+    default:
+      return typeof value === 'string';
+  }
+}
+
+/** A game rule from the server, or null if malformed. Before API 2.0.0 values were strings: normalize them. */
+function normalizeRule(raw: unknown): GameRule | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as { key?: unknown; type?: unknown; value?: unknown };
+  if (typeof r.key !== 'string' || !r.key) return null;
+  let value = r.value;
   if (value === 'true' || value === 'false') value = value === 'true';
   else if (typeof value === 'string' && /^-?\d+$/.test(value)) value = Number(value);
-  const type = raw.type === 'boolean' || raw.type === 'integer' ? raw.type : typeof value === 'boolean' ? 'boolean' : 'integer';
-  return { key: String(raw.key ?? ''), type, value: value as boolean | number };
+  if (typeof value !== 'boolean' && !Number.isSafeInteger(value)) return null;
+  return { key: r.key, type: typeof value === 'boolean' ? 'boolean' : 'integer', value: value as boolean | number };
+}
+
+/** A list from an MSMP reply: entries that don't parse are dropped; anything but a list is an error. */
+function replyList<T>(value: unknown, what: string, parse: (entry: unknown) => T | undefined): T[] {
+  if (!Array.isArray(value)) throw new HttpError(502, `The server sent an invalid ${what}`);
+  return value.map(parse).filter((x): x is T => x !== undefined);
+}
+
+const optionalText = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
+const withText = <T extends object>(base: T, extra: Record<string, unknown>): T => {
+  for (const [k, v] of Object.entries(extra)) if (typeof v === 'string' && v) (base as Record<string, unknown>)[k] = v;
+  return base;
+};
+
+function parseOperator(raw: unknown): Operator | undefined {
+  const o = (raw ?? {}) as { player?: unknown; permissionLevel?: unknown; bypassesPlayerLimit?: unknown };
+  const player = toPlayer(o.player);
+  if (!player) return undefined;
+  return {
+    player,
+    ...(Number.isInteger(o.permissionLevel) ? { permissionLevel: o.permissionLevel as number } : {}),
+    ...(typeof o.bypassesPlayerLimit === 'boolean' ? { bypassesPlayerLimit: o.bypassesPlayerLimit } : {}),
+  };
+}
+
+function parseUserBan(raw: unknown): UserBan | undefined {
+  const b = (raw ?? {}) as { player?: unknown; reason?: unknown; source?: unknown; expires?: unknown };
+  const player = toPlayer(b.player);
+  return player ? withText<UserBan>({ player }, { reason: b.reason, source: b.source, expires: b.expires }) : undefined;
+}
+
+function parseIpBan(raw: unknown): IpBan | undefined {
+  const b = (raw ?? {}) as { ip?: unknown; reason?: unknown; source?: unknown; expires?: unknown };
+  const ip = optionalText(b.ip);
+  return ip ? withText<IpBan>({ ip }, { reason: b.reason, source: b.source, expires: b.expires }) : undefined;
 }
 
 function playerRef(body: { name?: unknown; id?: unknown }): Player {
@@ -216,13 +268,15 @@ function protectedRoutes(app: FastifyInstance, deps: { store: ServerStore; manag
     try {
       await msmp.connect();
       const t0 = performance.now();
-      const status = unwrap<{ started?: boolean; players?: Player[]; version?: { name?: string } }>(await msmp.call('minecraft:server/status'), 'status');
+      const status = parseStatus(unwrap(await msmp.call('minecraft:server/status'), 'status'));
+      if (!status) throw new MsmpError('The server sent an invalid status', 'protocol');
       result.msmp.pingMs = Math.round(performance.now() - t0);
-      result.msmp.started = Boolean(status?.started);
-      result.msmp.version = status?.version?.name;
-      result.msmp.players = status?.players?.length ?? 0;
+      result.msmp.started = status.started;
+      result.msmp.version = status.version?.name;
+      result.msmp.players = status.players.length;
       try {
-        result.msmp.maxPlayers = Number(unwrap(await msmp.call('minecraft:serversettings/max_players'), 'max'));
+        const max = unwrap(await msmp.call('minecraft:serversettings/max_players'), 'max');
+        if (Number.isInteger(max)) result.msmp.maxPlayers = max as number;
       } catch {
         // optional
       }
@@ -301,7 +355,8 @@ function protectedRoutes(app: FastifyInstance, deps: { store: ServerStore; manag
     const unavailable: string[] = [];
     results.forEach((r, i) => {
       const key = keys[i]!;
-      if (r.status === 'fulfilled') settings[key] = unwrap<SettingValue>(r.value, SETTINGS[key]!.result);
+      const value = r.status === 'fulfilled' ? unwrap(r.value, SETTINGS[key]!.result) : undefined;
+      if (validSetting(key, value)) settings[key] = value;
       else unavailable.push(key);
     });
     if (unavailable.length === keys.length) throw new HttpError(502, 'The server returned no settings');
@@ -314,11 +369,15 @@ function protectedRoutes(app: FastifyInstance, deps: { store: ServerStore; manag
     const changes = Object.entries(body).map(([k, v]) => [k, coerceSetting(k, v)] as const);
     const applied: Settings = {};
     for (const [key, value] of changes) {
+      const already = Object.keys(applied).length ? ` (already applied: ${Object.keys(applied).join(', ')})` : '';
+      let answer: unknown;
       try {
-        applied[key] = unwrap<SettingValue>(await c.call(`minecraft:serversettings/${key}/set`, [value]), SETTINGS[key]!.result);
+        answer = unwrap(await c.call(`minecraft:serversettings/${key}/set`, [value]), SETTINGS[key]!.result);
       } catch (err) {
-        throw new HttpError(502, `Could not set ${key}: ${errorMessage(err)}${Object.keys(applied).length ? ` (already applied: ${Object.keys(applied).join(', ')})` : ''}`);
+        throw new HttpError(502, `Could not set ${key}: ${errorMessage(err)}${already}`);
       }
+      if (!validSetting(key, answer)) throw new HttpError(502, `The server answered the change of ${key} with an invalid value${already}`);
+      applied[key] = answer;
     }
     // The overview shows these two; update it now instead of at the next periodic refresh.
     if ('motd' in applied || 'max_players' in applied) await c.refreshInfo();
@@ -327,8 +386,8 @@ function protectedRoutes(app: FastifyInstance, deps: { store: ServerStore; manag
 
   // ---------- game rules ----------
   app.get<{ Params: { id: string } }>('/api/servers/:id/gamerules', async (req) => {
-    const raw = unwrap<{ key?: string; type?: string; value?: unknown }[]>(await conn(req).call('minecraft:gamerules'), 'gamerules') ?? [];
-    return raw.map(normalizeRule).sort((a, b) => a.key.localeCompare(b.key));
+    const rules = replyList(unwrap(await conn(req).call('minecraft:gamerules'), 'gamerules'), 'game rule list', (r) => normalizeRule(r) ?? undefined);
+    return rules.sort((a, b) => a.key.localeCompare(b.key));
   });
 
   app.put<{ Params: { id: string } }>('/api/servers/:id/gamerules', async (req) => {
@@ -336,8 +395,9 @@ function protectedRoutes(app: FastifyInstance, deps: { store: ServerStore; manag
     const key = String(body.key ?? '');
     if (!key) throw new HttpError(400, 'Game rule key is required');
     if (typeof body.value !== 'boolean' && !Number.isInteger(body.value)) throw new HttpError(400, 'Value must be true/false or a whole number');
-    const result = await conn(req).call('minecraft:gamerules/update', [{ key, value: body.value }]);
-    return normalizeRule(unwrap(result, 'gamerule'));
+    const rule = normalizeRule(unwrap(await conn(req).call('minecraft:gamerules/update', [{ key, value: body.value }]), 'gamerule'));
+    if (!rule) throw new HttpError(502, 'The server answered with an invalid game rule');
+    return rule;
   });
 
   // ---------- access lists ----------
@@ -350,10 +410,10 @@ function protectedRoutes(app: FastifyInstance, deps: { store: ServerStore; manag
       c.call('minecraft:ip_bans'),
     ]);
     const lists: AccessLists = {
-      allowlist: unwrap<Player[]>(allowlist, 'allowlist') ?? [],
-      operators: unwrap<Operator[]>(operators, 'operators') ?? [],
-      bans: unwrap<UserBan[]>(bans, 'banlist') ?? [],
-      ipBans: unwrap<IpBan[]>(ipBans, 'banlist') ?? [],
+      allowlist: replyList(unwrap(allowlist, 'allowlist'), 'allowlist', toPlayer),
+      operators: replyList(unwrap(operators, 'operators'), 'operator list', parseOperator),
+      bans: replyList(unwrap(bans, 'banlist'), 'ban list', parseUserBan),
+      ipBans: replyList(unwrap(ipBans, 'banlist'), 'IP ban list', parseIpBan),
     };
     return lists;
   });

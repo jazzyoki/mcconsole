@@ -3,6 +3,7 @@ import type net from 'node:net';
 import { after, describe, it } from 'node:test';
 import { WebSocketServer } from 'ws';
 import { MsmpClient, MsmpError, notificationParam, unwrap } from './msmp.js';
+import { SECRET, fakeMsmp, waitFor, type RpcRequest } from './testing/fakes.js';
 
 describe('MsmpClient', async () => {
   const secret = 'a'.repeat(40);
@@ -53,5 +54,122 @@ describe('unwrap', () => {
     assert.equal(unwrap({ max: 20 }, 'max'), 20);
     assert.equal(unwrap(20, 'max'), 20);
     assert.deepEqual(unwrap([1], 'players'), [1]);
+  });
+});
+
+describe('MsmpClient: JSON-RPC replies', async () => {
+  // Requests are collected; each test answers them by hand.
+  const requests: RpcRequest[] = [];
+  const fake = await fakeMsmp((req) => requests.push(req));
+  after(() => fake.close());
+
+  async function connected(callTimeoutMs = 2000) {
+    requests.length = 0;
+    const client = new MsmpClient({ host: '127.0.0.1', port: fake.port, secret: SECRET, tls: false, tlsInsecure: false, callTimeoutMs });
+    await client.connect();
+    return client;
+  }
+  const raw = (value: unknown) => fake.socket()!.send(JSON.stringify(value));
+  const nextRequests = (n: number) => waitFor(() => requests.length >= n, 2000, `${n} requests`);
+  const protocolError = (err: unknown) => err instanceof MsmpError && err.kind === 'protocol';
+
+  it('matches concurrent replies sent in reverse order and in a batch', async () => {
+    const client = await connected();
+    const notes: string[] = [];
+    client.on('notification', (name: string) => notes.push(name));
+    const calls = [client.call('a'), client.call('b'), client.call('c')];
+    await nextRequests(3);
+    const [a, b, c] = requests;
+    raw({ jsonrpc: '2.0', id: c!.id, result: 'C' });
+    raw([
+      { jsonrpc: '2.0', id: b!.id, result: 'B' },
+      { jsonrpc: '2.0', method: 'minecraft:notification/server/saved' },
+      { jsonrpc: '2.0', id: a!.id, result: 'A' },
+    ]);
+    assert.deepEqual(await Promise.all(calls), ['A', 'B', 'C']);
+    assert.deepEqual(notes, ['server/saved']);
+    client.close();
+  });
+
+  it('resolves an explicit null result', async () => {
+    const client = await connected();
+    const call = client.call('x');
+    await nextRequests(1);
+    raw({ jsonrpc: '2.0', id: requests[0]!.id, result: null });
+    assert.equal(await call, null);
+    client.close();
+  });
+
+  for (const [what, reply] of [
+    ['neither result nor error', {}],
+    ['both result and error', { result: 1, error: { code: 1, message: 'x' } }],
+    ['an error without a code', { error: { message: 'x' } }],
+    ['another JSON-RPC version', { jsonrpc: '1.0', result: 1 }],
+  ] as const) {
+    it(`rejects a reply with ${what}`, async () => {
+      const client = await connected();
+      const call = client.call('x');
+      await nextRequests(1);
+      raw({ jsonrpc: '2.0', id: requests[0]!.id, ...reply });
+      await assert.rejects(call, protocolError);
+      client.close();
+    });
+  }
+
+  it('ignores unknown, duplicate and late replies, and requests from the server', async () => {
+    const client = await connected(150);
+    const late = client.call('slow');
+    await nextRequests(1);
+    await assert.rejects(late, (err: unknown) => err instanceof MsmpError && err.kind === 'timeout');
+    raw({ jsonrpc: '2.0', id: requests[0]!.id, result: 'too late' });
+    raw({ jsonrpc: '2.0', id: 9999, result: 'unknown' });
+
+    const call = client.call('next', [], 2000);
+    await nextRequests(2);
+    const id = requests[1]!.id;
+    raw({ jsonrpc: '2.0', id, method: 'client/do_something' }); // a request, not our reply
+    raw({ jsonrpc: '2.0', id, result: 'first' });
+    raw({ jsonrpc: '2.0', id, result: 'duplicate' });
+    assert.equal(await call, 'first');
+    client.close();
+  });
+
+  it('rejects every pending call once when the connection closes', async () => {
+    const client = await connected();
+    let settled = 0;
+    const calls = [client.call('a'), client.call('b'), client.call('c')].map((p) =>
+      p.then(
+        () => assert.fail('resolved'),
+        (err: unknown) => {
+          settled++;
+          return err;
+        },
+      ),
+    );
+    await nextRequests(3);
+    fake.socket()!.terminate();
+    const errors = await Promise.all(calls);
+    assert.equal(settled, 3);
+    for (const err of errors) assert.ok(err instanceof MsmpError && err.kind === 'closed');
+  });
+
+  it('reports unreadable messages and cleans up error text from the server', async () => {
+    const client = await connected();
+    const problems: unknown[] = [];
+    client.on('protocol_error', (err: unknown) => problems.push(err));
+    raw('not json'.repeat(1)); // sent as a JSON string: a message that isn't an object
+    fake.socket()!.send('{ not json');
+    await waitFor(() => problems.length === 2, 2000, 'protocol errors');
+
+    const call = client.call('x');
+    await nextRequests(1);
+    raw({ jsonrpc: '2.0', id: requests[0]!.id, error: { code: -32603, message: `bad\u0000\u001b[31m thing ${'x'.repeat(1000)}` } });
+    await assert.rejects(call, (err: unknown) => {
+      assert.ok(err instanceof MsmpError && err.kind === 'rpc');
+      assert.doesNotMatch(err.message, /[\u0000-\u001f]/);
+      assert.ok(err.message.length <= 310, `${err.message.length} characters`);
+      return true;
+    });
+    client.close();
   });
 });

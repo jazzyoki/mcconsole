@@ -2,6 +2,7 @@
 // built into Minecraft Java Edition 1.21.9+. Auth is a Bearer token (management-server-secret).
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
+import { cleanText } from './errors.js';
 
 export interface MsmpOptions {
   host: string;
@@ -17,7 +18,7 @@ export interface MsmpOptions {
 export class MsmpError extends Error {
   constructor(
     message: string,
-    public readonly kind: 'auth' | 'network' | 'timeout' | 'rpc' | 'closed',
+    public readonly kind: 'auth' | 'network' | 'timeout' | 'rpc' | 'closed' | 'protocol',
     public readonly code?: number,
   ) {
     super(message);
@@ -81,7 +82,7 @@ export class MsmpClient extends EventEmitter {
         if (!opened) reject(classifyConnectError(err));
       });
       ws.on('close', (code, reasonBuf) => {
-        const reason = reasonBuf.toString() || `code ${code}`;
+        const reason = cleanText(reasonBuf.toString(), 120) || `code ${code}`;
         this.failPending(new MsmpError('Connection closed', 'closed'));
         if (!opened) {
           reject(new MsmpError(`Connection closed during handshake (${reason})`, 'network'));
@@ -129,34 +130,49 @@ export class MsmpClient extends EventEmitter {
     try {
       parsed = JSON.parse(text);
     } catch {
+      this.emit('protocol_error', new MsmpError('Received a message that is not JSON', 'protocol'));
       return;
     }
-    const messages = Array.isArray(parsed) ? parsed : [parsed];
-    for (const msg of messages) {
-      if (!msg || typeof msg !== 'object') continue;
-      const m = msg as { id?: unknown; method?: unknown; params?: unknown; result?: unknown; error?: unknown };
-      if (typeof m.method === 'string' && m.id === undefined) {
-        const name = m.method.startsWith(NOTIFICATION_PREFIX) ? m.method.slice(NOTIFICATION_PREFIX.length) : m.method;
-        try {
-          this.emit('notification', name, m.params);
-        } catch (err) {
-          // One failing listener must not drop the rest of a batch.
-          this.emit('protocol_error', err);
-        }
-        continue;
+    for (const msg of Array.isArray(parsed) ? parsed : [parsed]) {
+      try {
+        this.handleOne(msg);
+      } catch (err) {
+        // One bad entry (or failing listener) must not drop the rest of a batch.
+        this.emit('protocol_error', err);
       }
-      if (typeof m.id !== 'number') continue;
-      const pending = this.pending.get(m.id);
-      if (!pending) continue;
-      this.pending.delete(m.id);
-      clearTimeout(pending.timer);
-      if (m.error && typeof m.error === 'object') {
-        const e = m.error as { code?: number; message?: string; data?: unknown };
-        const detail = typeof e.data === 'string' ? e.data : e.message ?? 'Unknown error';
-        pending.reject(new MsmpError(detail, 'rpc', e.code));
-      } else {
-        pending.resolve(m.result);
+    }
+  }
+
+  private handleOne(msg: unknown): void {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+      throw new MsmpError('Received a message that is not a JSON-RPC object', 'protocol');
+    }
+    const m = msg as Record<string, unknown>;
+    if (typeof m.method === 'string') {
+      // A request from the server (it has an id) is never a reply to one of ours. MC Console serves no methods.
+      if (Object.hasOwn(m, 'id')) return;
+      const name = m.method.startsWith(NOTIFICATION_PREFIX) ? m.method.slice(NOTIFICATION_PREFIX.length) : m.method;
+      this.emit('notification', name, m.params);
+      return;
+    }
+    const pending = typeof m.id === 'number' ? this.pending.get(m.id) : undefined;
+    const problem = replyProblem(m);
+    if (!pending) {
+      // Unknown, duplicate or late (after a timeout) replies are dropped. An error with id null means the
+      // server couldn't read one of our requests.
+      if (m.id === null && !problem && Object.hasOwn(m, 'error')) {
+        throw new MsmpError(`The server rejected a request: ${rpcErrorText(m.error)}`, 'protocol');
       }
+      return;
+    }
+    this.pending.delete(m.id as number);
+    clearTimeout(pending.timer);
+    if (problem) {
+      pending.reject(new MsmpError(`Malformed reply from the server (${problem})`, 'protocol'));
+    } else if (Object.hasOwn(m, 'error')) {
+      pending.reject(new MsmpError(rpcErrorText(m.error), 'rpc', (m.error as { code: number }).code));
+    } else {
+      pending.resolve(m.result);
     }
   }
 
@@ -169,7 +185,29 @@ export class MsmpClient extends EventEmitter {
   }
 }
 
+/** What makes a JSON-RPC 2.0 response object invalid, or null if it is valid. */
+function replyProblem(m: Record<string, unknown>): string | null {
+  // Minecraft always sends "jsonrpc": "2.0"; tolerate its absence, but not another version.
+  if (Object.hasOwn(m, 'jsonrpc') && m.jsonrpc !== '2.0') return 'not JSON-RPC 2.0';
+  const hasResult = Object.hasOwn(m, 'result');
+  const hasError = Object.hasOwn(m, 'error');
+  if (hasResult && hasError) return 'both result and error';
+  if (!hasResult && !hasError) return 'neither result nor error';
+  if (hasError) {
+    const e = m.error as { code?: unknown; message?: unknown } | null;
+    if (!e || typeof e !== 'object' || !Number.isInteger(e.code) || typeof e.message !== 'string') return 'invalid error object';
+  }
+  return null;
+}
+
+function rpcErrorText(error: unknown): string {
+  const e = error as { message?: unknown; data?: unknown };
+  const text = typeof e.data === 'string' && e.data ? e.data : typeof e.message === 'string' ? e.message : 'Unknown error';
+  return cleanText(text) || 'Unknown error';
+}
+
 function classifyConnectError(err: Error): MsmpError {
+  if (err instanceof MsmpError) return err;
   const msg = err.message;
   if (/\b401\b/.test(msg)) return new MsmpError('Authentication failed: check the management secret (and allowed origins)', 'auth', 401);
   if (/\b403\b/.test(msg)) return new MsmpError('Forbidden (403)', 'auth', 403);
