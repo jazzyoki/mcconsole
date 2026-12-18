@@ -85,7 +85,11 @@ export interface FakeRcon {
   close: () => Promise<void>;
 }
 
-export async function fakeRcon(handler: RconHandler): Promise<FakeRcon> {
+/**
+ * `vanillaReadMs`: read like vanilla Minecraft's RCON thread. It reads once, this long after data arrives, and drops
+ * the connection unless that read holds exactly one whole frame: packets sent back to back land in one read.
+ */
+export async function fakeRcon(handler: RconHandler, opts: { vanillaReadMs?: number } = {}): Promise<FakeRcon> {
   let open = 0;
   let peak = 0;
   const sockets = new Set<net.Socket>();
@@ -99,15 +103,25 @@ export async function fakeRcon(handler: RconHandler): Promise<FakeRcon> {
     });
     socket.on('error', () => undefined);
     let buf: Buffer = Buffer.alloc(0);
+    const send = (bytes: Buffer) => {
+      if (!socket.destroyed) socket.write(bytes);
+    };
+    let reading: NodeJS.Timeout | null = null;
     socket.on('data', (chunk: Buffer) => {
       buf = Buffer.concat([buf, chunk]);
+      if (opts.vanillaReadMs !== undefined) {
+        reading ??= setTimeout(() => {
+          reading = null;
+          const { frames, rest } = readFrames(buf);
+          buf = Buffer.alloc(0);
+          if (frames.length !== 1 || rest.length) socket.destroy(); // vanilla's "one read, one packet" check
+          else handler(frames[0]!, send, socket);
+        }, opts.vanillaReadMs);
+        return;
+      }
       const { frames, rest } = readFrames(buf);
       buf = rest;
-      for (const f of frames) {
-        handler(f, (bytes) => {
-          if (!socket.destroyed) socket.write(bytes);
-        }, socket);
-      }
+      for (const f of frames) handler(f, send, socket);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

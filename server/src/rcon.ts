@@ -181,6 +181,10 @@ export class RconClient extends EventEmitter {
     // Large outputs come in several packets. Minecraft answers requests in order, so a second
     // packet with an unknown type marks the end: its reply ("Unknown request 0") comes last.
     // Minecraft sends at least one response packet per command, even when the output is empty.
+    // The end marker goes out only once that first response is here: Minecraft reads each request with a
+    // single read and drops the connection, without running anything, if that read holds more than one
+    // packet. Sent right after the command, the end marker often arrives in the same read (seen over Tailscale).
+    let markerSent = false;
     await this.waitFor(
       (p) => {
         if (p.id !== id && p.id !== terminatorId) return false;
@@ -190,6 +194,10 @@ export class RconClient extends EventEmitter {
           return true;
         }
         responses++;
+        if (!markerSent) {
+          markerSent = true;
+          socket.write(encodePacket(terminatorId, TYPE_RESPONSE, ''));
+        }
         const size = Buffer.byteLength(p.body, 'utf8');
         if (kept + size <= MAX_OUTPUT_BYTES) {
           parts.push(p.body);
@@ -199,10 +207,7 @@ export class RconClient extends EventEmitter {
         }
         return false;
       },
-      () => {
-        socket.write(encodePacket(id, TYPE_COMMAND, text));
-        socket.write(encodePacket(terminatorId, TYPE_RESPONSE, ''));
-      },
+      () => socket.write(encodePacket(id, TYPE_COMMAND, text)),
       this.opts.timeoutMs ?? 10000,
       // The connection is dropped after a timeout (see waitFor). Don't retry automatically: it may have run.
       `RCON did not answer in time. ${uncertain}`,

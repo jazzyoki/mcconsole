@@ -57,6 +57,8 @@ describe('RconClient', async () => {
         }
       },
     }),
+    // Reads like Minecraft: a command and an end marker sent together would end the connection.
+    { vanillaReadMs: 20 },
   );
   after(() => srv.close());
 
@@ -128,8 +130,9 @@ describe('RconClient failures', () => {
     }
   });
 
-  it('does not take an end marker without a response for empty output', async () => {
-    const { srv, client } = await setup(() => undefined);
+  it('does not take an end marker reply that comes before the response', async () => {
+    // The end marker's id is the command's id + 1; this server answers it although it was never sent.
+    const { srv, client } = await setup((f, send) => send(rconFrame(f.id + 1, 0, 'Unknown request 0')));
     try {
       await assert.rejects(client.command('list'), kind('network', /may or may not have run/));
       assert.equal(client.connected, false);
