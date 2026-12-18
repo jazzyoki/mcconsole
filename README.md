@@ -7,6 +7,7 @@ A self-hosted web console to monitor and manage several Minecraft Java Edition s
 - **Overview** of all servers: health, players online, ping, uptime and version, plus a live activity feed.
 - **Server pages** for each server: online players (kick, ban), live server settings, game rules, allowlist, operators, bans, broadcast messages, save and stop.
 - **Console** with free-form commands, command history and saved commands.
+- **Settings** (top right): dark or light theme, the version you run and a link to this repository.
 
 MC Console uses two protocols that are built into Minecraft itself. It works with vanilla, Fabric, Paper and Spigot servers, and you don't need to install a mod or plugin:
 
@@ -255,7 +256,7 @@ git pull
 docker compose up -d --build
 ```
 
-Changing a value in `docker-compose.yml` or `.env` takes effect after `docker compose up -d`. Changing `ADMIN_PASSWORD` logs out every open session.
+Settings in MC Console shows which version you run; [Releases](https://github.com/jazzyoki/mcconsole/releases) lists what changed. Changing a value in `docker-compose.yml` or `.env` takes effect after `docker compose up -d`. Changing `ADMIN_PASSWORD` logs out every open session.
 
 #### Option B: From source with Node.js
 
@@ -395,6 +396,7 @@ server/   Fastify backend
   scripts/         mock Minecraft server for development
 web/      React + Vite frontend
 shared/   TypeScript types shared by both
+version.txt   the release version Settings shows (copied into the Docker image)
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) if you'd like to help.

@@ -150,6 +150,12 @@ export interface AccessLists {
 
 export type AccessListName = 'allowlist' | 'operators' | 'bans' | 'ip_bans';
 
+/** GET /api/version */
+export interface VersionInfo {
+  /** The release version from version.txt, or null when the file is missing or malformed. */
+  version: string | null;
+}
+
 /** Messages on the /api/stream server-sent-events channel. */
 export type StreamMessage =
   | { type: 'snapshot'; servers: ServerSummary[]; events: ServerEvent[] }

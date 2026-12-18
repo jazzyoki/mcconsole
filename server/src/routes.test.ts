@@ -21,6 +21,7 @@ async function testApp(): Promise<{ app: FastifyInstance; dir: string; manager: 
     store: new ServerStore(dir),
     manager,
     webDist: null,
+    version: '1.2.3',
   });
   return { app, dir, manager };
 }
@@ -77,6 +78,13 @@ describe('API authentication', () => {
       assert.equal((await app.inject({ method: 'POST', url, payload, headers: { cookie, 'x-mcconsole': '1' } })).statusCode, 400);
     });
   }
+
+  it('GET /api/version needs a session', async () => {
+    assert.equal((await app.inject({ url: '/api/version' })).statusCode, 401);
+    const res = await app.inject({ url: '/api/version', headers: { cookie } });
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json(), { version: '1.2.3' });
+  });
 
   it('rejects a forged or expired session cookie', async () => {
     const forged = `${SESSION_COOKIE}=${String(Date.now() + 60_000)}.not-a-signature`;

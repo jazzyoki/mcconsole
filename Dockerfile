@@ -29,6 +29,8 @@ COPY web/package.json web/
 RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/server/dist server/dist
 COPY --from=build /app/web/dist web/dist
+# The release version the settings show (read by server/src/version.ts).
+COPY version.txt ./
 RUN mkdir -p /data && chown node:node /data
 USER node
 VOLUME ["/data"]

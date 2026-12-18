@@ -17,6 +17,8 @@ export interface AppOptions {
   trustProxy?: FastifyServerOptions['trustProxy'];
   /** Folder with the built web app; null to serve the API only. */
   webDist?: string | null;
+  /** The release version from version.txt, shown in the web app's settings. */
+  version?: string | null;
 }
 
 export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
@@ -26,7 +28,7 @@ export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
     bodyLimit: 64 * 1024,
   });
   await app.register(cookie);
-  registerRoutes(app, { auth: opts.auth, store: opts.store, manager: opts.manager });
+  registerRoutes(app, { auth: opts.auth, store: opts.store, manager: opts.manager, version: opts.version ?? null });
 
   // Serve the built web app (production / Docker). In development Vite serves it instead.
   if (opts.webDist && existsSync(path.join(opts.webDist, 'index.html'))) {

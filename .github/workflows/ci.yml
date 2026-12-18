@@ -3,12 +3,25 @@ name: CI
 on:
   push:
     branches: [main]
+    # Release tags (e.g. 1.0.1): also checks that version.txt says the same.
+    tags: ['*']
   pull_request:
 
 permissions:
   contents: read
 
 jobs:
+  version:
+    name: version.txt matches the release tag
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          if [ "$(cat version.txt)" != "$GITHUB_REF_NAME" ]; then
+            echo "version.txt says $(cat version.txt), but the tag is $GITHUB_REF_NAME"; exit 1
+          fi
+
   check:
     name: Typecheck, test, build
     runs-on: ubuntu-latest
@@ -96,10 +109,12 @@ jobs:
           test "$(status -c "$jar" -H 'content-type: application/json' -H 'x-mcconsole: 1' \
             --data '{"username":"ci-admin","password":"ci-password-123"}' http://localhost:8080/api/auth/login)" = 200
           # The router decodes %61 to "a": the encoded spelling must not get around the check.
-          for path in /api/servers /%61pi/servers; do
+          for path in /api/servers /%61pi/servers /api/version; do
             test "$(status http://localhost:8080$path)" = 401
             test "$(status -b "$jar" http://localhost:8080$path)" = 200
           done
+          # The version the settings show comes from version.txt in the image.
+          test "$(curl -s -b "$jar" http://localhost:8080/api/version)" = "{\"version\":\"$(cat version.txt)\"}"
           # Changes also need the header a cross-site form can't send.
           test "$(status -b "$jar" -H 'content-type: application/json' --data '{}' http://localhost:8080/api/servers/test)" = 403
           test "$(status -b "$jar" -H 'x-mcconsole: 1' -X POST http://localhost:8080/api/auth/logout)" = 200

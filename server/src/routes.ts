@@ -12,6 +12,7 @@ import type {
   Settings,
   StreamMessage,
   UserBan,
+  VersionInfo,
 } from '@mcconsole/shared';
 import net from 'node:net';
 import { performance } from 'node:perf_hooks';
@@ -180,7 +181,7 @@ class Streams {
   }
 }
 
-export function registerRoutes(app: FastifyInstance, deps: { auth: Auth; store: ServerStore; manager: Manager }): void {
+export function registerRoutes(app: FastifyInstance, deps: { auth: Auth; store: ServerStore; manager: Manager; version: string | null }): void {
   const { auth } = deps;
   const streams = new Streams();
   // Open streams would keep the HTTP server from closing: end them first.
@@ -242,10 +243,12 @@ export function registerRoutes(app: FastifyInstance, deps: { auth: Auth; store: 
   });
 }
 
-function protectedRoutes(app: FastifyInstance, deps: { auth: Auth; store: ServerStore; manager: Manager; streams: Streams }): void {
-  const { auth, store, manager, streams } = deps;
+function protectedRoutes(app: FastifyInstance, deps: { auth: Auth; store: ServerStore; manager: Manager; version: string | null; streams: Streams }): void {
+  const { auth, store, manager, version, streams } = deps;
 
   app.get('/api/auth/me', async () => ({ username: config.adminUsername }));
+  // Behind the login like the rest: the version would tell strangers which known bugs to try.
+  app.get('/api/version', async (): Promise<VersionInfo> => ({ version }));
 
   // ---------- live stream (server-sent events) ----------
   // The stream lives only as long as its session: it ends at expiry, on logout and on shutdown. The browser then

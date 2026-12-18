@@ -3,6 +3,7 @@ import { Auth } from './auth.js';
 import { config, loadSessionSecret } from './config.js';
 import { Manager } from './manager.js';
 import { ServerStore } from './store.js';
+import { readVersion, VERSION_FILE } from './version.js';
 
 if (!config.adminPassword || config.adminPassword.length < 8) {
   console.error('ADMIN_PASSWORD must be set (at least 8 characters), in docker-compose.yml or in .env.');
@@ -16,6 +17,7 @@ if (config.adminPassword === 'change-me') {
 const store = new ServerStore(config.dataDir);
 const manager = new Manager();
 const auth = new Auth(config.adminUsername, config.adminPassword, loadSessionSecret(), config.sessionDays * 24 * 60 * 60 * 1000);
+const version = readVersion();
 
 const app = await buildApp({
   auth,
@@ -24,7 +26,10 @@ const app = await buildApp({
   logger: { level: config.logLevel },
   trustProxy: config.trustProxy,
   webDist: config.webDist,
+  version,
 });
+if (version) app.log.info(`MC Console ${version}`);
+else app.log.warn(`No valid version in ${VERSION_FILE}; the settings show "unknown"`);
 
 manager.start(store.list());
 

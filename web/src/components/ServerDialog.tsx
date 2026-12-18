@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import type { ConnectionTestResult, ServerConfigInput, ServerConfigView } from '@mcconsole/shared';
 import { api, errorText } from '../api';
 import { CheckIcon } from './Icons';
+import { useModal } from './useModal';
 
 const ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
 
@@ -14,12 +15,6 @@ function randomString(length: number): string {
     }
   }
   return out;
-}
-
-const FOCUSABLE = 'input:not([disabled]), button:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
-
-function focusable(root: HTMLElement): HTMLElement[] {
-  return [...root.querySelectorAll<HTMLElement>(FOCUSABLE)];
 }
 
 interface Props {
@@ -49,50 +44,9 @@ export default function ServerDialog({ existing, onClose, onSaved, onDeleted }: 
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<'test' | 'save' | 'delete' | null>(null);
   const dialogRef = useRef<HTMLFormElement>(null);
-  // Parents pass a new onClose on every render (live updates re-render them often): keep the latest in a ref,
-  // so the effect below runs once and never moves the focus while someone is typing.
-  const onCloseRef = useRef(onClose);
-  useEffect(() => {
-    onCloseRef.current = onClose;
-  }, [onClose]);
+  const trapTab = useModal(dialogRef, onClose);
   /** Bumped on every edit: a test result belongs to the form as it was when the test started. */
   const revision = useRef(0);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    const previous = document.activeElement as HTMLElement | null;
-    dialog?.querySelector<HTMLInputElement>('input')?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCloseRef.current();
-    };
-    // A modal keeps the keyboard focus inside: focus that lands outside goes back to the dialog.
-    const onFocusIn = (e: FocusEvent) => {
-      if (dialog && e.target instanceof Node && !dialog.contains(e.target)) focusable(dialog)[0]?.focus();
-    };
-    window.addEventListener('keydown', onKey);
-    document.addEventListener('focusin', onFocusIn);
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      document.removeEventListener('focusin', onFocusIn);
-      previous?.focus?.();
-    };
-  }, []);
-
-  /** Tab and Shift+Tab wrap around inside the dialog. */
-  const trapTab = (e: ReactKeyboardEvent) => {
-    if (e.key !== 'Tab' || !dialogRef.current) return;
-    const items = focusable(dialogRef.current);
-    const first = items[0];
-    const last = items[items.length - 1];
-    if (!first || !last) return;
-    if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault();
-      first.focus();
-    }
-  };
 
   const set = <K extends keyof ServerConfigInput>(key: K, value: ServerConfigInput[K]) => {
     revision.current++;
