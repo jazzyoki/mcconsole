@@ -1,7 +1,7 @@
 {
-  // Type-checks the tests and test helpers too (the build leaves them out).
+  // Type-checks the tests, test helpers and dev scripts too (the build leaves them out).
   "extends": "./tsconfig.json",
-  "compilerOptions": { "noEmit": true },
-  "include": ["src"],
+  "compilerOptions": { "noEmit": true, "rootDir": "." },
+  "include": ["src", "scripts"],
   "exclude": []
 }

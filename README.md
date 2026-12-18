@@ -374,7 +374,7 @@ npm run mock -w server            # optional: a fake Minecraft server (MSMP :255
 npm run dev                       # backend on :8080, web UI with hot reload on http://localhost:5173
 ```
 
-With the mock running, add a server with host `127.0.0.1`, MSMP port `25585`, TLS off, secret `mocksecretmocksecretmocksecretmocksecret`, RCON port `25575` and RCON password `mockpassword`.
+With the mock running, add a server with host `127.0.0.1`, MSMP port `25585`, TLS off, secret `mocksecretmocksecretmocksecretmocksecret`, RCON port `25575` and RCON password `mockpassword`. The mock listens on `127.0.0.1` only. `MOCK_HOST`, `MOCK_MSMP_PORT`, `MOCK_RCON_PORT`, `MOCK_SECRET` and `MOCK_RCON_PASSWORD` change that; the mock doesn't print credentials you set this way, but don't use a real server's secret or password for it.
 
 | Script | |
 | --- | --- |
