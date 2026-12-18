@@ -628,6 +628,10 @@ export class Manager {
     this.broadcast({ type: 'event', event });
   }
 
+  get subscriberCount(): number {
+    return this.listeners.size;
+  }
+
   subscribe(listener: Listener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);

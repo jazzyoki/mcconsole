@@ -28,7 +28,15 @@ const app = await buildApp({
 
 manager.start(store.list());
 
+let stopping = false;
 const shutdown = async () => {
+  if (stopping) return;
+  stopping = true;
+  // Open streams are ended by a preClose hook; if anything else holds the server open, don't wait forever.
+  setTimeout(() => {
+    app.log.warn('Shutdown took longer than 5 s; exiting anyway');
+    process.exit(0);
+  }, 5000).unref();
   manager.stopAll();
   await app.close();
   process.exit(0);

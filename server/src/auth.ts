@@ -33,6 +33,8 @@ export class Auth {
   private readonly key: Buffer;
   private attempts = new Map<string, { count: number; resetAt: number }>();
   private checking = 0;
+  /** Logged-out tokens, until they would have expired anyway. */
+  private revoked = new Map<string, number>();
 
   constructor(
     username: string,
@@ -90,13 +92,29 @@ export class Auth {
   }
 
   verifyToken(token: string | undefined): boolean {
-    if (!token) return false;
+    return this.expiresAt(token) !== null;
+  }
+
+  /** When a valid session token expires (ms since the epoch); null if the token isn't valid (any more). */
+  expiresAt(token: string | undefined): number | null {
+    if (!token) return null;
     const dot = token.indexOf('.');
-    if (dot <= 0) return false;
+    if (dot <= 0) return null;
     const payload = token.slice(0, dot);
     const sig = Buffer.from(token.slice(dot + 1));
-    if (!safeEqual(sig, Buffer.from(this.sign(payload)))) return false;
-    return Number(payload) > Date.now();
+    if (!safeEqual(sig, Buffer.from(this.sign(payload)))) return null;
+    const expires = Number(payload);
+    if (!(expires > Date.now()) || this.revoked.has(token)) return null;
+    return expires;
+  }
+
+  /** Ends a session (logout): the token stops working, also if someone kept a copy of the cookie. */
+  revoke(token: string | undefined): void {
+    const expires = this.expiresAt(token);
+    if (expires === null) return;
+    const now = Date.now();
+    for (const [t, exp] of this.revoked) if (exp <= now) this.revoked.delete(t);
+    this.revoked.set(token!, expires);
   }
 
   private sign(payload: string): string {

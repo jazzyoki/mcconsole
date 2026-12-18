@@ -156,8 +156,35 @@ function message(value: unknown, max = 512): { literal: string } {
   return { literal };
 }
 
+/** Unsent stream data above which a reader counts as stalled and is dropped (it reconnects with a snapshot). */
+const MAX_STREAM_BACKLOG = 4 * 1024 * 1024;
+const STREAM_PING_MS = 25000;
+
+/** The open /api/stream responses, so logout and shutdown can end them. */
+class Streams {
+  private open = new Set<{ token: string; end: () => void }>();
+  closing = false;
+
+  add(entry: { token: string; end: () => void }): () => void {
+    this.open.add(entry);
+    return () => this.open.delete(entry);
+  }
+
+  endSession(token: string): void {
+    for (const s of [...this.open]) if (s.token === token) s.end();
+  }
+
+  endAll(): void {
+    this.closing = true;
+    for (const s of [...this.open]) s.end();
+  }
+}
+
 export function registerRoutes(app: FastifyInstance, deps: { auth: Auth; store: ServerStore; manager: Manager }): void {
   const { auth } = deps;
+  const streams = new Streams();
+  // Open streams would keep the HTTP server from closing: end them first.
+  app.addHook('preClose', async () => streams.endAll());
 
   app.setErrorHandler((err: unknown, req, reply) => {
     if (err instanceof HttpError) return reply.code(err.status).send({ error: err.message });
@@ -189,7 +216,12 @@ export function registerRoutes(app: FastifyInstance, deps: { auth: Auth; store: 
     return { username: config.adminUsername };
   });
 
-  app.post('/api/auth/logout', async (_req, reply) => {
+  app.post('/api/auth/logout', async (req, reply) => {
+    const token = req.cookies[SESSION_COOKIE];
+    if (token) {
+      auth.revoke(token);
+      streams.endSession(token);
+    }
     reply.clearCookie(SESSION_COOKIE, { path: '/' });
     return { ok: true };
   });
@@ -206,17 +238,29 @@ export function registerRoutes(app: FastifyInstance, deps: { auth: Auth; store: 
         return reply.code(403).send({ error: 'Missing x-mcconsole header' });
       }
     });
-    protectedRoutes(api, deps);
+    protectedRoutes(api, { ...deps, streams });
   });
 }
 
-function protectedRoutes(app: FastifyInstance, deps: { store: ServerStore; manager: Manager }): void {
-  const { store, manager } = deps;
+function protectedRoutes(app: FastifyInstance, deps: { auth: Auth; store: ServerStore; manager: Manager; streams: Streams }): void {
+  const { auth, store, manager, streams } = deps;
 
   app.get('/api/auth/me', async () => ({ username: config.adminUsername }));
 
   // ---------- live stream (server-sent events) ----------
+  // The stream lives only as long as its session: it ends at expiry, on logout and on shutdown. The browser then
+  // reconnects; with a valid session it gets a fresh snapshot, otherwise a 401 that shows the login page.
   app.get('/api/stream', (req, reply) => {
+    const token = req.cookies[SESSION_COOKIE] ?? '';
+    const expiresAt = auth.expiresAt(token);
+    if (expiresAt === null) {
+      void reply.code(401).send({ error: 'Not logged in' });
+      return;
+    }
+    if (streams.closing) {
+      void reply.code(503).send({ error: 'Shutting down' });
+      return;
+    }
     reply.hijack();
     const res = reply.raw;
     res.writeHead(200, {
@@ -225,14 +269,30 @@ function protectedRoutes(app: FastifyInstance, deps: { store: ServerStore; manag
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
     });
-    const send = (msg: StreamMessage) => res.write(`data: ${JSON.stringify(msg)}\n\n`);
-    send({ type: 'snapshot', servers: manager.summaries(), events: manager.recentEvents(undefined, 300) });
-    const unsubscribe = manager.subscribe(send);
-    const ping = setInterval(() => res.write(': ping\n\n'), 25000);
-    req.raw.on('close', () => {
+    let ended = false;
+    let unsubscribe = () => {};
+    let forget = () => {};
+    const end = () => {
+      if (ended) return;
+      ended = true;
       clearInterval(ping);
+      clearTimeout(expiry);
       unsubscribe();
-    });
+      forget();
+      if (!res.writableEnded) res.end();
+    };
+    const write = (chunk: string) => {
+      if (ended) return;
+      // A reader that can't keep up is dropped rather than buffered without limit.
+      if (res.writableLength > MAX_STREAM_BACKLOG) end();
+      else res.write(chunk);
+    };
+    const ping = setInterval(() => (auth.verifyToken(token) ? write(': ping\n\n') : end()), STREAM_PING_MS);
+    const expiry = setTimeout(end, Math.min(Math.max(expiresAt - Date.now(), 0), 2 ** 31 - 1));
+    forget = streams.add({ token, end });
+    req.raw.on('close', end);
+    write(`data: ${JSON.stringify({ type: 'snapshot', servers: manager.summaries(), events: manager.recentEvents(undefined, 300) } satisfies StreamMessage)}\n\n`);
+    unsubscribe = manager.subscribe((msg) => write(`data: ${JSON.stringify(msg)}\n\n`));
   });
 
   // ---------- server configs ----------
