@@ -9,7 +9,7 @@ A self-hosted web console to monitor and manage several Minecraft Java Edition s
 - **Console** with free-form commands, command history and saved commands.
 - **Settings** (top right): dark or light theme, the version you run and a link to this repository.
 
-MC Console uses two protocols that are built into Minecraft itself. It works with vanilla, Fabric, Paper and Spigot servers, and you don't need to install a mod or plugin:
+MC Console uses two protocols that are built into the Minecraft server itself, so you don't need to install a mod or plugin. That's why it works with vanilla servers as well as with Spigot, Paper, Fabric, Forge, NeoForge and other modded servers, as long as they run Minecraft 1.21.9 or newer:
 
 | Protocol | Used for | Needs |
 | --- | --- | --- |
