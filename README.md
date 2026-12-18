@@ -2,6 +2,8 @@
 
 A self-hosted web console to monitor and manage several Minecraft Java Edition servers from one place. It's built for servers that are only reachable on a private network, such as a [Tailscale](https://tailscale.com) tailnet.
 
+![MC Console overview: three servers with health, players, ping and uptime, and a live activity feed](docs/screenshots/overview.png)
+
 - **Overview** of all servers: health, players online, ping, uptime and version, plus a live activity feed.
 - **Server pages** for each server: online players (kick, ban), live server settings, game rules, allowlist, operators, bans, broadcast messages, save and stop.
 - **Console** with free-form commands, command history and saved commands.
@@ -17,6 +19,7 @@ There is no TPS or CPU monitoring by design. A server's health comes from whethe
 
 ## Contents
 
+- [Screenshots](#screenshots)
 - [How it works](#how-it-works)
 - [Setup](#setup)
   - [1. Enable MSMP and RCON on your server](#1-enable-msmp-and-rcon-on-your-server)
@@ -28,6 +31,32 @@ There is no TPS or CPU monitoring by design. A server's health comes from whethe
 - [Security](#security)
 - [Development](#development)
 - [License](#license)
+
+## Screenshots
+
+These show MC Console with the fake test server that comes with it (see [Development](#development)). Click an image for the full size.
+
+<table>
+  <tr>
+    <td width="50%"><a href="docs/screenshots/server-overview.png"><img src="docs/screenshots/server-overview.png" alt="Server page with players, ping, uptime and recent events"></a><br><sub><b>Server page:</b> who is online, ping, uptime, last save and recent events</sub></td>
+    <td width="50%"><a href="docs/screenshots/players.png"><img src="docs/screenshots/players.png" alt="Players tab with kick and ban buttons"></a><br><sub><b>Players:</b> who is online and for how long, with kick and ban</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><a href="docs/screenshots/settings.png"><img src="docs/screenshots/settings.png" alt="Settings tab with live server settings"></a><br><sub><b>Settings:</b> MOTD, difficulty, view distance and more, applied live</sub></td>
+    <td width="50%"><a href="docs/screenshots/game-rules.png"><img src="docs/screenshots/game-rules.png" alt="Game rules tab with toggles and number fields"></a><br><sub><b>Game rules:</b> switch rules on and off or set their values</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><a href="docs/screenshots/access.png"><img src="docs/screenshots/access.png" alt="Access tab with allowlist, operators and bans"></a><br><sub><b>Access:</b> allowlist, operators, player and IP bans</sub></td>
+    <td width="50%"><a href="docs/screenshots/console.png"><img src="docs/screenshots/console.png" alt="Console tab with RCON commands and MSMP events"></a><br><sub><b>Console:</b> RCON commands with history and saved commands, next to live events</sub></td>
+  </tr>
+</table>
+
+<details>
+<summary>Adding a server</summary>
+
+![The Add server dialog, with a server.properties snippet that updates as you type](docs/screenshots/add-server.png)
+
+</details>
 
 ## How it works
 

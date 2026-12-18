@@ -55,6 +55,28 @@ const notify = (method: string, params?: unknown) => {
   for (const c of clients) c.send(msg);
 };
 const status = () => ({ started: true, players: online, version: { name: '1.21.10', protocol: 773 } });
+
+/** Replies like a vanilla server for a few common commands. */
+function rconReply(command: string): string {
+  const [name = '', ...args] = command.trim().replace(/^\//, '').split(/\s+/);
+  switch (name) {
+    case 'list':
+      return `There are ${online.length} of a max of ${String(settings.max_players)} players online: ${online.map((x) => x.name).join(', ')}`;
+    case 'say':
+    case 'save-all':
+      return name === 'save-all' ? 'Saving the game (this may take a moment!)Saved the game' : '';
+    case 'time':
+      return args[0] === 'query' ? 'The time is 6000' : `Set the time to ${args[1] === 'night' ? 13000 : 1000}`;
+    case 'weather':
+      return `Set the weather to ${args[0] === 'rain' ? 'rain' : args[0] === 'thunder' ? 'rain & thunder' : 'clear'}`;
+    case 'difficulty':
+      return args[0] ? `The difficulty has been set to ${args[0]}` : 'The difficulty is Normal';
+    case 'seed':
+      return 'Seed: [-4172144997902289642]';
+    default:
+      return `§cUnknown or incomplete command, see below for error§r\n${command}<--[HERE]`;
+  }
+}
 const match = (a: { id?: string; name?: string }, b: P) => (a.id && a.id === b.id) || (a.name && a.name.toLowerCase() === b.name.toLowerCase());
 const resolve = (p: { id?: string; name?: string }): P => pool.find((x) => match(p, x)) ?? { id: p.id ?? uuid(500 + Math.floor(Math.random() * 400)), name: p.name ?? 'unknown' };
 
@@ -192,10 +214,7 @@ net
           authed = p.body === RCON_PASSWORD;
           sock.write(encodePacket(authed ? p.id : -1, 2, ''));
         } else if (p.type === 2 && authed) {
-          const out = p.body === 'list'
-            ? `There are ${online.length} of a max of ${String(settings.max_players)} players online: ${online.map((x) => x.name).join(', ')}`
-            : `§a[mock]§r executed: ${p.body}`;
-          sock.write(encodePacket(p.id, 0, out));
+          sock.write(encodePacket(p.id, 0, rconReply(p.body)));
         } else {
           sock.write(encodePacket(p.id, 0, `Unknown request ${p.type.toString(16)}`));
         }
