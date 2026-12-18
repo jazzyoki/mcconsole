@@ -49,4 +49,11 @@ describe('PlayersTab roles', () => {
     expect(roleOf('Alex')).toBe('Player');
     expect(screen.queryByRole('alert')).toBeNull();
   });
+
+  it("names each row's buttons after the player", async () => {
+    mockApi(() => ({ body: [] }));
+    render(<PlayersTab server={server} onMessageAll={() => undefined} />);
+    for (const name of ['Kick Steve', 'Ban Steve', 'Kick Alex', 'Ban Alex']) expect(screen.getByRole('button', { name })).toBeTruthy();
+    await screen.findAllByText('Player');
+  });
 });

@@ -5,6 +5,7 @@ import { api, errorText } from '../api';
 import Header from '../components/Header';
 import { BroadcastIcon, GearIcon, SaveIcon, StopIcon } from '../components/Icons';
 import ServerDialog from '../components/ServerDialog';
+import { TabList, tabId } from '../components/TabList';
 import StatusChip from '../components/StatusChip';
 import { useLive } from '../live';
 import AccessTab from '../tabs/AccessTab';
@@ -133,16 +134,15 @@ export default function ServerDetail({ onLogout }: { onLogout: () => void }) {
           )}
         </div>
 
-        <div role="tablist" aria-label="Server sections" className="tabs">
-          {TABS.map((t) => (
-            <button key={t.id} type="button" role="tab" className="tab" aria-selected={tab === t.id} onClick={() => setTab(t.id)}>
-              {t.label}
-              {t.id === 'players' && online ? ` · ${server.players.length}` : ''}
-            </button>
-          ))}
-        </div>
+        <TabList
+          label="Server sections"
+          panelId="server-section"
+          selected={tab}
+          onSelect={setTab}
+          tabs={TABS.map((t) => ({ id: t.id, label: t.id === 'players' && online ? `${t.label} · ${server.players.length}` : t.label }))}
+        />
 
-        <div role="tabpanel">
+        <div role="tabpanel" id="server-section" aria-labelledby={tabId('server-section', tab)} tabIndex={0}>
           {tab === 'overview' && <OverviewTab server={server} />}
           {tab === 'players' && <PlayersTab server={server} onMessageAll={() => setTab('console')} />}
           {tab === 'settings' && <SettingsTab server={server} />}

@@ -105,3 +105,15 @@ describe('Console drafts', () => {
     expect(message.value).toBe('');
   });
 });
+
+describe('Quick actions', () => {
+  it('each button says which action it runs', () => {
+    const server = { id: 's1', name: 'Survival', players: [{ name: 'Steve' }], msmp: { connected: true }, rcon: { enabled: true } } as unknown as ServerSummary;
+    render(<ConsoleTab server={server} />);
+    const actions = screen.getByRole('heading', { name: 'Quick actions' }).parentElement!;
+    expect(within(actions).getAllByRole('button')).toHaveLength(4);
+    for (const name of ['Run: Save world', 'Run: Save & flush to disk', 'Run: Kick all players', 'Stop server']) {
+      expect(within(actions).getByRole('button', { name })).toBeTruthy();
+    }
+  });
+});

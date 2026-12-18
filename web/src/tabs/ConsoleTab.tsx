@@ -260,13 +260,16 @@ export default function ConsoleTab({ server }: { server: ServerSummary }) {
 }
 
 function QuickAction({ title, method, onRun, disabled, tone, label = 'Run' }: { title: string; method: string; onRun: () => void; disabled: boolean; tone?: 'warn' | 'danger'; label?: string }) {
+  // The accessible name says which action (several buttons read "Run") and starts with the visible label.
+  const verb = label.replace(/…$/, '');
+  const name = title.toLowerCase().startsWith(verb.toLowerCase()) ? title : `${verb}: ${title}`;
   return (
     <li>
       <div style={{ flex: 1 }}>
         <div style={{ fontWeight: 500 }}>{title}</div>
         <div className="key">{method}</div>
       </div>
-      <button type="button" className={`btn ${tone ?? ''}`} disabled={disabled} onClick={onRun}>
+      <button type="button" className={`btn ${tone ?? ''}`} aria-label={name} disabled={disabled} onClick={onRun}>
         {label}
       </button>
     </li>

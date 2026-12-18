@@ -115,10 +115,10 @@ export default function PlayersTab({ server, onMessageAll }: { server: ServerSum
                   </td>
                   <td style={{ textAlign: 'right' }}>
                     <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-                      <button type="button" className="btn" disabled={busy} onClick={() => kick([p])}>
+                      <button type="button" className="btn" aria-label={`Kick ${p.name}`} disabled={busy} onClick={() => kick([p])}>
                         Kick
                       </button>
-                      <button type="button" className="btn" style={{ color: 'var(--red)' }} disabled={busy} onClick={() => ban(p)}>
+                      <button type="button" className="btn" style={{ color: 'var(--red)' }} aria-label={`Ban ${p.name}`} disabled={busy} onClick={() => ban(p)}>
                         Ban
                       </button>
                     </div>
