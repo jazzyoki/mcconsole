@@ -10,7 +10,11 @@ import { registerRoutes } from './routes.js';
 import { ServerStore } from './store.js';
 
 if (!config.adminPassword || config.adminPassword.length < 8) {
-  console.error('ADMIN_PASSWORD must be set (at least 8 characters). See .env.example.');
+  console.error('ADMIN_PASSWORD must be set (at least 8 characters), in docker-compose.yml or in .env.');
+  process.exit(1);
+}
+if (config.adminPassword === 'change-me') {
+  console.error('ADMIN_PASSWORD is still the example value "change-me". Choose your own password.');
   process.exit(1);
 }
 

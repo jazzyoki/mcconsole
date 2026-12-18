@@ -28,7 +28,7 @@ export const config = {
   host: env.HOST ?? '0.0.0.0',
   dataDir: path.resolve(env.DATA_DIR ?? './data'),
   webDist: path.resolve(env.WEB_DIST ?? path.join(here, '../../web/dist')),
-  adminUsername: env.ADMIN_USERNAME ?? 'admin',
+  adminUsername: env.ADMIN_USERNAME || 'admin',
   adminPassword: env.ADMIN_PASSWORD ?? '',
   /** Set to true when MC Console is served over HTTPS (e.g. behind tailscale serve). */
   cookieSecure: env.COOKIE_SECURE === 'true',

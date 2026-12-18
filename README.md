@@ -152,17 +152,60 @@ A few things to know:
 
 On a machine that can reach your servers (for example any machine in your tailnet):
 
-```sh
-git clone https://github.com/jazzyoki/mcconsole.git
-cd mcconsole
-cp .env.example .env
-# edit .env and set ADMIN_PASSWORD (at least 8 characters)
-docker compose up -d --build
-```
+1. Get the code:
 
-Open `http://<that machine>:8080` and log in with `admin` and your password.
+   ```sh
+   git clone https://github.com/jazzyoki/mcconsole.git
+   cd mcconsole
+   ```
+
+2. Set the login for the web UI in `docker-compose.yml`, under `environment:`. Replace the `${...}` expressions with your own values:
+
+   ```yaml
+       environment:
+         ADMIN_USERNAME: admin
+         ADMIN_PASSWORD: my-long-random-password   # at least 8 characters
+   ```
+
+   You can also leave `docker-compose.yml` as it is and put the values in a `.env` file next to it (`ADMIN_PASSWORD=my-long-random-password`). That keeps your settings out of the tracked file, so `git pull` never conflicts with them.
+
+3. Start it:
+
+   ```sh
+   docker compose up -d --build
+   ```
+
+Open `http://<that machine>:8080` and log in with your username and password.
 
 The compose file uses **host networking**, so the container can reach your servers through the host's Tailscale connection and resolve MagicDNS names. Server configs are kept in the Docker volume `mcconsole-data`.
+
+If `docker compose` stops with `Set ADMIN_PASSWORD in docker-compose.yml or in .env`, the password isn't set yet. If the container keeps restarting, `docker compose logs` shows why, for example a password shorter than 8 characters.
+
+**Example `docker-compose.yml`** with every setting written out. Values in this file override `.env`. Write a `$` in a value as `$$`, because Compose reads `$` as the start of a variable.
+
+```yaml
+services:
+  mcconsole:
+    build: .                      # builds the image from this folder
+    image: mcconsole:latest
+    container_name: mcconsole
+    restart: unless-stopped
+    network_mode: host            # reach your servers through the host's Tailscale connection
+    environment:
+      ADMIN_USERNAME: admin
+      ADMIN_PASSWORD: change-me   # required: at least 8 characters (MC Console refuses to start with "change-me")
+      PORT: 8080                  # port for the web UI and API
+      COOKIE_SECURE: "false"      # "true" when served over HTTPS, e.g. behind `tailscale serve`
+      POLL_INTERVAL_MS: 5000      # how often each server is asked for its status
+      DEGRADED_PING_MS: 100       # MSMP round trip (ms) above which a server counts as "degraded"
+      SESSION_DAYS: 7             # how long a login lasts
+      LOG_LEVEL: info             # debug, info, warn or error
+    volumes:
+      - mcconsole-data:/data      # server configs and the session key
+
+volumes:
+  mcconsole-data:
+```
 
 To update to a new version:
 
@@ -170,6 +213,8 @@ To update to a new version:
 git pull
 docker compose up -d --build
 ```
+
+Changing a value in `docker-compose.yml` or `.env` takes effect after `docker compose up -d`. Changing `ADMIN_PASSWORD` logs out every open session.
 
 #### Option B: From source with Node.js
 
@@ -211,7 +256,7 @@ WantedBy=multi-user.target
 tailscale serve --bg 8080
 ```
 
-Then set `COOKIE_SECURE=true` in `.env` and restart MC Console.
+Then set `COOKIE_SECURE` to `true` (in `docker-compose.yml` or `.env`) and restart MC Console.
 
 ### 4. Add your servers
 
@@ -231,7 +276,7 @@ Click **Test connection**. You should see something like `MSMP: connected in 12 
 
 ## Configuration
 
-MC Console reads these environment variables (from `.env` in Docker or from-source installs):
+MC Console reads these environment variables. With Docker, set them under `environment:` in `docker-compose.yml` or in `.env` next to it ([example](#option-a-docker-recommended)). From source, set them in `.env`.
 
 | Variable | Default | Description |
 | --- | --- | --- |

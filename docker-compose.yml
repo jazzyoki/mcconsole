@@ -1,3 +1,12 @@
+# MC Console with Docker Compose. Set ADMIN_PASSWORD, then run:
+#   docker compose up -d --build
+#
+# Every value below can be set in two ways:
+#   - here: replace the ${...} expression with your value, e.g.  ADMIN_PASSWORD: my-long-password
+#   - in a .env file next to this file, e.g.  ADMIN_PASSWORD=my-long-password
+#     (keeps your settings out of this tracked file, so `git pull` stays clean)
+# Write a "$" in a value in this file as "$$".
+
 services:
   mcconsole:
     build: .
@@ -5,9 +14,21 @@ services:
     container_name: mcconsole
     restart: unless-stopped
     # Host networking lets the container reach your Minecraft servers through the host's
-    # Tailscale interface (and MagicDNS names). The UI listens on $PORT on the host.
+    # Tailscale interface (and MagicDNS names). The UI listens on PORT on the host.
     network_mode: host
-    env_file: .env
+    environment:
+      # Login for the web UI. The password needs at least 8 characters.
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in docker-compose.yml or in .env}
+      # Port for the web UI and API
+      PORT: ${PORT:-8080}
+      # Set to "true" when MC Console is served over HTTPS (e.g. behind `tailscale serve`)
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      # Optional tuning
+      POLL_INTERVAL_MS: ${POLL_INTERVAL_MS:-5000}  # how often each server is asked for its status
+      DEGRADED_PING_MS: ${DEGRADED_PING_MS:-100}   # MSMP round trip above this marks a server "degraded"
+      SESSION_DAYS: ${SESSION_DAYS:-7}             # how long a login lasts
+      LOG_LEVEL: ${LOG_LEVEL:-info}
     volumes:
       - mcconsole-data:/data
 
