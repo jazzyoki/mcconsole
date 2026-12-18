@@ -1,0 +1,394 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type {
+  AccessListName,
+  AccessLists,
+  ConnectionTestResult,
+  GameRule,
+  IpBan,
+  Operator,
+  Player,
+  ServerConfigInput,
+  SettingValue,
+  Settings,
+  StreamMessage,
+  UserBan,
+} from '@mcconsole/shared';
+import { performance } from 'node:perf_hooks';
+import { SESSION_COOKIE, type Auth } from './auth.js';
+import { config } from './config.js';
+import { errorMessage, HttpError } from './errors.js';
+import type { Manager } from './manager.js';
+import { MsmpClient, unwrap } from './msmp.js';
+import { RconClient } from './rcon.js';
+import { buildConfig, toView, type ServerStore } from './store.js';
+
+type SettingType = 'boolean' | 'integer' | 'string' | 'difficulty' | 'game_mode';
+
+/** MSMP minecraft:serversettings/* keys: value type and the name of the getter's result. */
+const SETTINGS: Record<string, { type: SettingType; result: string }> = {
+  motd: { type: 'string', result: 'message' },
+  max_players: { type: 'integer', result: 'max' },
+  difficulty: { type: 'difficulty', result: 'difficulty' },
+  game_mode: { type: 'game_mode', result: 'mode' },
+  force_game_mode: { type: 'boolean', result: 'forced' },
+  allow_flight: { type: 'boolean', result: 'allowed' },
+  view_distance: { type: 'integer', result: 'distance' },
+  simulation_distance: { type: 'integer', result: 'distance' },
+  spawn_protection_radius: { type: 'integer', result: 'radius' },
+  pause_when_empty_seconds: { type: 'integer', result: 'seconds' },
+  entity_broadcast_range: { type: 'integer', result: 'percentage_points' },
+  autosave: { type: 'boolean', result: 'enabled' },
+  player_idle_timeout: { type: 'integer', result: 'seconds' },
+  operator_user_permission_level: { type: 'integer', result: 'level' },
+  use_allowlist: { type: 'boolean', result: 'used' },
+  enforce_allowlist: { type: 'boolean', result: 'enforced' },
+  hide_online_players: { type: 'boolean', result: 'hidden' },
+  accept_transfers: { type: 'boolean', result: 'accepted' },
+  status_replies: { type: 'boolean', result: 'enabled' },
+  status_heartbeat_interval: { type: 'integer', result: 'seconds' },
+};
+
+const DIFFICULTIES = ['peaceful', 'easy', 'normal', 'hard'];
+const GAME_MODES = ['survival', 'creative', 'adventure', 'spectator'];
+const PLAYER_NAME_RE = /^[A-Za-z0-9_]{1,16}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const IP_RE = /^(\d{1,3}\.){3}\d{1,3}$|^[0-9a-f:]+$/i;
+const BAN_SOURCE = 'MC Console';
+
+function coerceSetting(key: string, value: unknown): SettingValue {
+  const def = SETTINGS[key];
+  if (!def) throw new HttpError(400, `Unknown setting ${key}`);
+  switch (def.type) {
+    case 'boolean':
+      if (typeof value !== 'boolean') throw new HttpError(400, `${key} must be true or false`);
+      return value;
+    case 'integer': {
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < 0) throw new HttpError(400, `${key} must be a whole number`);
+      return n;
+    }
+    case 'difficulty':
+      if (!DIFFICULTIES.includes(String(value))) throw new HttpError(400, `${key} must be one of ${DIFFICULTIES.join(', ')}`);
+      return String(value);
+    case 'game_mode':
+      if (!GAME_MODES.includes(String(value))) throw new HttpError(400, `${key} must be one of ${GAME_MODES.join(', ')}`);
+      return String(value);
+    default:
+      if (typeof value !== 'string' || value.length > 256) throw new HttpError(400, `${key} must be text (max 256 characters)`);
+      return value;
+  }
+}
+
+/** Before API 2.0.0 game rule values were strings; normalize to boolean/integer. */
+function normalizeRule(raw: { key?: string; type?: string; value?: unknown }): GameRule {
+  let value = raw.value;
+  if (value === 'true' || value === 'false') value = value === 'true';
+  else if (typeof value === 'string' && /^-?\d+$/.test(value)) value = Number(value);
+  const type = raw.type === 'boolean' || raw.type === 'integer' ? raw.type : typeof value === 'boolean' ? 'boolean' : 'integer';
+  return { key: String(raw.key ?? ''), type, value: value as boolean | number };
+}
+
+function playerRef(body: { name?: unknown; id?: unknown }): Player {
+  if (typeof body.id === 'string' && UUID_RE.test(body.id)) return { id: body.id, ...(typeof body.name === 'string' ? { name: body.name } : {}) };
+  const name = String(body.name ?? '').trim();
+  if (!PLAYER_NAME_RE.test(name)) throw new HttpError(400, 'Enter a valid player name (letters, digits, _; max 16)');
+  return { name };
+}
+
+function message(text: unknown, max = 512): { literal: string } {
+  const literal = String(text ?? '').trim();
+  if (!literal) throw new HttpError(400, 'Message is empty');
+  if (literal.length > max) throw new HttpError(400, `Message too long (max ${max} characters)`);
+  return { literal };
+}
+
+export function registerRoutes(app: FastifyInstance, deps: { auth: Auth; store: ServerStore; manager: Manager }): void {
+  const { auth, store, manager } = deps;
+
+  // ---------- auth guard ----------
+  app.addHook('onRequest', async (req: FastifyRequest, reply: FastifyReply) => {
+    const url = req.url.split('?')[0] ?? '';
+    if (!url.startsWith('/api/')) return;
+    if (url === '/api/auth/login' || url === '/api/health') return;
+    if (!auth.verifyToken(req.cookies[SESSION_COOKIE])) {
+      return reply.code(401).send({ error: 'Not logged in' });
+    }
+    // CSRF: cross-site forms can't set custom headers.
+    if (req.method !== 'GET' && req.headers['x-mcconsole'] !== '1') {
+      return reply.code(403).send({ error: 'Missing x-mcconsole header' });
+    }
+  });
+
+  app.setErrorHandler((err: unknown, req, reply) => {
+    if (err instanceof HttpError) return reply.code(err.status).send({ error: err.message });
+    const status = (err as { statusCode?: number }).statusCode;
+    if (status && status >= 400 && status < 500) return reply.code(status).send({ error: errorMessage(err) });
+    req.log.error(err);
+    return reply.code(500).send({ error: 'Internal error' });
+  });
+
+  app.get('/api/health', async () => ({ ok: true }));
+
+  // ---------- session ----------
+  app.post('/api/auth/login', async (req, reply) => {
+    const body = (req.body ?? {}) as { username?: string; password?: string };
+    if (!auth.allowAttempt(req.ip)) throw new HttpError(429, 'Too many failed attempts. Try again in 15 minutes.');
+    if (!auth.checkCredentials(req.ip, String(body.username ?? ''), String(body.password ?? ''))) {
+      throw new HttpError(401, 'Wrong username or password');
+    }
+    const { token, maxAgeSeconds } = auth.issueToken();
+    reply.setCookie(SESSION_COOKIE, token, {
+      path: '/',
+      httpOnly: true,
+      sameSite: 'strict',
+      secure: config.cookieSecure,
+      maxAge: maxAgeSeconds,
+    });
+    return { username: config.adminUsername };
+  });
+
+  app.post('/api/auth/logout', async (_req, reply) => {
+    reply.clearCookie(SESSION_COOKIE, { path: '/' });
+    return { ok: true };
+  });
+
+  app.get('/api/auth/me', async () => ({ username: config.adminUsername }));
+
+  // ---------- live stream (server-sent events) ----------
+  app.get('/api/stream', (req, reply) => {
+    reply.hijack();
+    const res = reply.raw;
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    const send = (msg: StreamMessage) => res.write(`data: ${JSON.stringify(msg)}\n\n`);
+    send({ type: 'snapshot', servers: manager.summaries(), events: manager.recentEvents(undefined, 300) });
+    const unsubscribe = manager.subscribe(send);
+    const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+    req.raw.on('close', () => {
+      clearInterval(ping);
+      unsubscribe();
+    });
+  });
+
+  // ---------- server configs ----------
+  app.get('/api/servers', async () => manager.summaries());
+
+  app.post('/api/servers', async (req, reply) => {
+    const cfg = buildConfig(req.body as Partial<ServerConfigInput>);
+    store.add(cfg);
+    manager.add(cfg);
+    reply.code(201);
+    return toView(cfg);
+  });
+
+  app.get<{ Params: { id: string } }>('/api/servers/:id/config', async (req) => toView(store.get(req.params.id)));
+
+  app.put<{ Params: { id: string } }>('/api/servers/:id', async (req) => {
+    const cfg = buildConfig(req.body as Partial<ServerConfigInput>, store.get(req.params.id));
+    store.replace(cfg);
+    manager.replace(cfg);
+    return toView(cfg);
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/servers/:id', async (req) => {
+    store.remove(req.params.id);
+    manager.remove(req.params.id);
+    return { ok: true };
+  });
+
+  /** Tries both connections without saving. With `id`, blank secrets fall back to the stored ones. */
+  app.post('/api/servers/test', async (req): Promise<ConnectionTestResult> => {
+    const body = (req.body ?? {}) as Partial<ServerConfigInput> & { id?: string };
+    const cfg = buildConfig(body, body.id ? store.get(body.id) : undefined);
+    const result: ConnectionTestResult = { msmp: { ok: false }, rcon: { ok: false, skipped: !cfg.rcon.enabled } };
+
+    const msmp = new MsmpClient({ host: cfg.host, port: cfg.msmp.port, secret: cfg.msmp.secret, tls: cfg.msmp.tls, tlsInsecure: cfg.msmp.tlsInsecure });
+    try {
+      await msmp.connect();
+      const t0 = performance.now();
+      const status = unwrap<{ started?: boolean; players?: Player[]; version?: { name?: string } }>(await msmp.call('minecraft:server/status'), 'status');
+      result.msmp.pingMs = Math.round(performance.now() - t0);
+      result.msmp.started = Boolean(status?.started);
+      result.msmp.version = status?.version?.name;
+      result.msmp.players = status?.players?.length ?? 0;
+      try {
+        result.msmp.maxPlayers = Number(unwrap(await msmp.call('minecraft:serversettings/max_players'), 'max'));
+      } catch {
+        // optional
+      }
+      result.msmp.ok = true;
+    } catch (err) {
+      result.msmp.error = errorMessage(err);
+    } finally {
+      msmp.close();
+    }
+
+    if (cfg.rcon.enabled) {
+      const rcon = new RconClient({ host: cfg.host, port: cfg.rcon.port, password: cfg.rcon.password });
+      try {
+        const t0 = performance.now();
+        await rcon.connect();
+        result.rcon.pingMs = Math.round(performance.now() - t0);
+        result.rcon.ok = true;
+      } catch (err) {
+        result.rcon.error = errorMessage(err);
+      } finally {
+        rcon.close();
+      }
+    }
+    return result;
+  });
+
+  // ---------- events ----------
+  app.get<{ Querystring: { serverId?: string; limit?: string } }>('/api/events', async (req) =>
+    manager.recentEvents(req.query.serverId, Math.min(Number(req.query.limit) || 200, 500)),
+  );
+
+  // ---------- per-server actions ----------
+  type IdReq = FastifyRequest<{ Params: { id: string } }>;
+  const conn = (req: IdReq) => manager.get(req.params.id);
+
+  app.get<{ Params: { id: string } }>('/api/servers/:id', async (req) => conn(req).summary);
+
+  app.post<{ Params: { id: string } }>('/api/servers/:id/save', async (req) => {
+    const flush = Boolean((req.body as { flush?: boolean } | undefined)?.flush);
+    await conn(req).call('minecraft:server/save', [flush]);
+    return { ok: true };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/servers/:id/stop', async (req) => {
+    await conn(req).call('minecraft:server/stop');
+    return { ok: true };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/servers/:id/message', async (req) => {
+    const body = (req.body ?? {}) as { message?: string; overlay?: boolean };
+    await conn(req).call('minecraft:server/system_message', [{ message: message(body.message), overlay: Boolean(body.overlay) }]);
+    return { ok: true };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/servers/:id/players/kick', async (req) => {
+    const body = (req.body ?? {}) as { players?: { name?: string; id?: string }[]; message?: string };
+    const players = (body.players ?? []).map(playerRef);
+    if (players.length === 0) throw new HttpError(400, 'No players given');
+    const msg = body.message?.trim() ? message(body.message, 256) : undefined;
+    await conn(req).call('minecraft:players/kick', [players.map((player) => ({ player, ...(msg ? { message: msg } : {}) }))]);
+    return { ok: true };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/servers/:id/rcon', async (req) => {
+    const command = String((req.body as { command?: string } | undefined)?.command ?? '');
+    const output = await conn(req).rconCommand(command);
+    return { output };
+  });
+
+  // ---------- settings ----------
+  app.get<{ Params: { id: string } }>('/api/servers/:id/settings', async (req) => {
+    const c = conn(req);
+    const keys = Object.keys(SETTINGS);
+    const results = await Promise.allSettled(keys.map((k) => c.call(`minecraft:serversettings/${k}`)));
+    const settings: Settings = {};
+    const unavailable: string[] = [];
+    results.forEach((r, i) => {
+      const key = keys[i]!;
+      if (r.status === 'fulfilled') settings[key] = unwrap<SettingValue>(r.value, SETTINGS[key]!.result);
+      else unavailable.push(key);
+    });
+    if (unavailable.length === keys.length) throw new HttpError(502, 'The server returned no settings');
+    return { settings, unavailable };
+  });
+
+  app.put<{ Params: { id: string } }>('/api/servers/:id/settings', async (req) => {
+    const c = conn(req);
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const changes = Object.entries(body).map(([k, v]) => [k, coerceSetting(k, v)] as const);
+    const applied: Settings = {};
+    for (const [key, value] of changes) {
+      try {
+        applied[key] = unwrap<SettingValue>(await c.call(`minecraft:serversettings/${key}/set`, [value]), SETTINGS[key]!.result);
+      } catch (err) {
+        throw new HttpError(502, `Could not set ${key}: ${errorMessage(err)}${Object.keys(applied).length ? ` (already applied: ${Object.keys(applied).join(', ')})` : ''}`);
+      }
+    }
+    return { settings: applied };
+  });
+
+  // ---------- game rules ----------
+  app.get<{ Params: { id: string } }>('/api/servers/:id/gamerules', async (req) => {
+    const raw = unwrap<{ key?: string; type?: string; value?: unknown }[]>(await conn(req).call('minecraft:gamerules'), 'gamerules') ?? [];
+    return raw.map(normalizeRule).sort((a, b) => a.key.localeCompare(b.key));
+  });
+
+  app.put<{ Params: { id: string } }>('/api/servers/:id/gamerules', async (req) => {
+    const body = (req.body ?? {}) as { key?: string; value?: unknown };
+    const key = String(body.key ?? '');
+    if (!key) throw new HttpError(400, 'Game rule key is required');
+    if (typeof body.value !== 'boolean' && !Number.isInteger(body.value)) throw new HttpError(400, 'Value must be true/false or a whole number');
+    const result = await conn(req).call('minecraft:gamerules/update', [{ key, value: body.value }]);
+    return normalizeRule(unwrap(result, 'gamerule'));
+  });
+
+  // ---------- access lists ----------
+  app.get<{ Params: { id: string } }>('/api/servers/:id/access', async (req) => {
+    const c = conn(req);
+    const [allowlist, operators, bans, ipBans] = await Promise.all([
+      c.call('minecraft:allowlist'),
+      c.call('minecraft:operators'),
+      c.call('minecraft:bans'),
+      c.call('minecraft:ip_bans'),
+    ]);
+    const lists: AccessLists = {
+      allowlist: unwrap<Player[]>(allowlist, 'allowlist') ?? [],
+      operators: unwrap<Operator[]>(operators, 'operators') ?? [],
+      bans: unwrap<UserBan[]>(bans, 'banlist') ?? [],
+      ipBans: unwrap<IpBan[]>(ipBans, 'banlist') ?? [],
+    };
+    return lists;
+  });
+
+  app.post<{ Params: { id: string; list: AccessListName; action: 'add' | 'remove' } }>(
+    '/api/servers/:id/access/:list/:action',
+    async (req) => {
+      const { list, action } = req.params;
+      if (action !== 'add' && action !== 'remove') throw new HttpError(404, 'Unknown action');
+      const body = (req.body ?? {}) as { name?: string; id?: string; ip?: string; reason?: string; permissionLevel?: number };
+      const reason = body.reason?.trim() ? body.reason.trim().slice(0, 256) : undefined;
+      const c = conn(req);
+      let entry: unknown;
+      switch (list) {
+        case 'allowlist':
+          entry = playerRef(body);
+          break;
+        case 'operators': {
+          const player = playerRef(body);
+          if (action === 'remove') entry = player;
+          else {
+            const level = Number(body.permissionLevel ?? 4);
+            if (![1, 2, 3, 4].includes(level)) throw new HttpError(400, 'Permission level must be 1-4');
+            entry = { player, permissionLevel: level };
+          }
+          break;
+        }
+        case 'bans': {
+          const player = playerRef(body);
+          entry = action === 'remove' ? player : { player, source: BAN_SOURCE, ...(reason ? { reason } : {}) };
+          break;
+        }
+        case 'ip_bans': {
+          const ip = String(body.ip ?? '').trim();
+          if (!IP_RE.test(ip)) throw new HttpError(400, 'Enter a valid IP address');
+          entry = action === 'remove' ? ip : { ip, source: BAN_SOURCE, ...(reason ? { reason } : {}) };
+          break;
+        }
+        default:
+          throw new HttpError(404, 'Unknown list');
+      }
+      await c.call(`minecraft:${list}/${action}`, [[entry]]);
+      return { ok: true };
+    },
+  );
+}

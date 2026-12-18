@@ -1,0 +1,13 @@
+{
+  "name": "@mcconsole/shared",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "description": "Types shared by the MC Console server and web app (type-only, no runtime code)",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts"
+    }
+  }
+}

@@ -1,0 +1,15 @@
+services:
+  mcconsole:
+    build: .
+    image: mcconsole:latest
+    container_name: mcconsole
+    restart: unless-stopped
+    # Host networking lets the container reach your Minecraft servers through the host's
+    # Tailscale interface (and MagicDNS names). The UI listens on $PORT on the host.
+    network_mode: host
+    env_file: .env
+    volumes:
+      - mcconsole-data:/data
+
+volumes:
+  mcconsole-data:
