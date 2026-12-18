@@ -15,3 +15,7 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    ignore:
+      # Stay on even-numbered (LTS) Node.js releases
+      - dependency-name: node
+        versions: [">=25 <26", ">=27 <28", ">=29 <30", ">=31 <32"]
