@@ -30,9 +30,45 @@ interface ServerState {
 
 type Listener = (msg: StreamMessage) => void;
 
+const PROTOCOL_WARN_EVERY_MS = 10000;
+
 export function playerName(p: Player | undefined): string {
   return p?.name ?? p?.id ?? 'unknown player';
 }
+
+/** A player reference from a server message, or undefined if it isn't one. */
+export function toPlayer(raw: unknown): Player | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const { id, name } = raw as { id?: unknown; name?: unknown };
+  const player: Player = {};
+  if (typeof id === 'string' && id) player.id = id;
+  if (typeof name === 'string' && name) player.name = name;
+  return player.id || player.name ? player : undefined;
+}
+
+/** Validates a whole server/status result. Returns undefined if any part is malformed. */
+export function parseStatus(raw: unknown): ServerState | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const s = raw as { started?: unknown; players?: unknown; version?: unknown };
+  if (s.started !== undefined && typeof s.started !== 'boolean') return undefined;
+  if (s.players !== undefined && !Array.isArray(s.players)) return undefined;
+  const players: Player[] = [];
+  for (const entry of (s.players as unknown[] | undefined) ?? []) {
+    const p = toPlayer(entry);
+    if (!p) return undefined;
+    players.push(p);
+  }
+  let version: ServerState['version'] = null;
+  if (s.version !== undefined && s.version !== null) {
+    if (typeof s.version !== 'object') return undefined;
+    const v = s.version as { name?: unknown; protocol?: unknown };
+    if (typeof v.name !== 'string') return undefined;
+    version = { name: v.name, protocol: typeof v.protocol === 'number' ? v.protocol : 0 };
+  }
+  return { started: s.started === true, players, version };
+}
+
+class MalformedMessage extends Error {}
 
 class ServerConnection {
   readonly summary: ServerSummary;
@@ -95,7 +131,15 @@ class ServerConnection {
       tlsInsecure: this.cfg.msmp.tlsInsecure,
     });
     this.msmp = client;
-    client.on('notification', (name: string, params: unknown) => this.onNotification(name, params));
+    // A malformed message from the server must never take the whole backend down.
+    client.on('notification', (name: string, params: unknown) => {
+      try {
+        this.onNotification(name, params);
+      } catch (err) {
+        this.protocolWarning(`notification ${name}`, err);
+      }
+    });
+    client.on('protocol_error', (err: unknown) => this.protocolWarning('message', err));
     client.on('close', (reason: string) => {
       if (this.stopped) return;
       this.summary.msmp.connected = false;
@@ -146,9 +190,9 @@ class ServerConnection {
     this.polling = true;
     try {
       const t0 = performance.now();
-      const status = unwrap<ServerState>(await this.msmp.call('minecraft:server/status'), 'status');
+      const status = unwrap<unknown>(await this.msmp.call('minecraft:server/status'), 'status');
       this.summary.msmp.pingMs = Math.round(performance.now() - t0);
-      this.applyStatus(status);
+      if (!this.applyStatus(status)) this.protocolWarning('status reply', new MalformedMessage('invalid status'));
       if (this.polls % SETTINGS_REFRESH_EVERY === 0) await this.refreshBasics();
       this.polls++;
       this.update();
@@ -184,17 +228,19 @@ class ServerConnection {
     if (motd.status === 'fulfilled') this.summary.motd = String(unwrap(motd.value, 'message') ?? '');
   }
 
-  private applyStatus(status: ServerState | undefined): void {
-    if (!status || typeof status !== 'object') return;
+  /** Applies a server/status result. Validates all of it first; returns false (and changes nothing) if malformed. */
+  private applyStatus(raw: unknown): boolean {
+    const status = parseStatus(raw);
+    if (!status) return false;
     const wasStarted = this.summary.started;
     this.summary.started = Boolean(status.started);
     if (this.summary.started && !wasStarted && this.summary.upSince === null) this.summary.upSince = Date.now();
     if (!this.summary.started) this.summary.upSince = null;
-    if (status.version) this.summary.version = { name: String(status.version.name), protocol: Number(status.version.protocol) };
+    if (status.version) this.summary.version = status.version;
 
     const previous = new Map(this.summary.players.map((p) => [p.id ?? p.name, p]));
     const next: OnlinePlayer[] = [];
-    for (const p of status.players ?? []) {
+    for (const p of status.players) {
       const key = p.id ?? p.name ?? '';
       const known = previous.get(key);
       // Players already online when we first connect get joinedAt = null (unknown).
@@ -202,22 +248,39 @@ class ServerConnection {
     }
     this.summary.players = next;
     this.summary.lastUpdate = Date.now();
+    return true;
+  }
+
+  private lastProtocolWarning = 0;
+
+  /** Records a malformed server message as a warning event (at most one every 10 s). Never includes the raw content. */
+  private protocolWarning(what: string, err: unknown): void {
+    const now = Date.now();
+    if (now - this.lastProtocolWarning < PROTOCOL_WARN_EVERY_MS) return;
+    this.lastProtocolWarning = now;
+    const detail = err instanceof MalformedMessage ? undefined : errorMessage(err);
+    this.manager.addEvent(this, 'system', 'warn', `Ignored a malformed MSMP ${what}`, detail);
   }
 
   private onNotification(name: string, params: unknown): void {
-    const player = () => notificationParam<Player>(params, 'player');
+    const player = () => toPlayer(notificationParam<unknown>(params, 'player'));
+    const required = () => {
+      const p = player();
+      if (!p) throw new MalformedMessage('missing player');
+      return p;
+    };
     switch (name) {
       case 'players/joined': {
-        const p = player();
-        if (p && !this.summary.players.some((x) => (x.id ?? x.name) === (p.id ?? p.name))) {
+        const p = required();
+        if (!this.summary.players.some((x) => (x.id ?? x.name) === (p.id ?? p.name))) {
           this.summary.players.push({ id: p.id, name: playerName(p), joinedAt: Date.now() });
         }
         this.manager.addEvent(this, 'msmp', 'success', `${playerName(p)} joined the game`);
         break;
       }
       case 'players/left': {
-        const p = player();
-        this.summary.players = this.summary.players.filter((x) => (x.id ?? x.name) !== (p?.id ?? p?.name));
+        const p = required();
+        this.summary.players = this.summary.players.filter((x) => (x.id ?? x.name) !== (p.id ?? p.name));
         this.manager.addEvent(this, 'msmp', 'info', `${playerName(p)} left the game`);
         break;
       }
@@ -234,16 +297,16 @@ class ServerConnection {
         this.manager.addEvent(this, 'msmp', 'info', 'World saved');
         break;
       case 'server/status':
-        this.applyStatus(notificationParam<ServerState>(params, 'status'));
+        if (!this.applyStatus(notificationParam<unknown>(params, 'status'))) throw new MalformedMessage('invalid status');
         break;
       case 'operators/added': {
-        const op = notificationParam<{ player?: Player }>(params, 'player');
-        this.manager.addEvent(this, 'msmp', 'info', `${playerName(op?.player)} is now an operator`);
+        const op = notificationParam<{ player?: unknown } | null>(params, 'player');
+        this.manager.addEvent(this, 'msmp', 'info', `${playerName(toPlayer(op?.player))} is now an operator`);
         break;
       }
       case 'operators/removed': {
-        const op = notificationParam<{ player?: Player }>(params, 'player');
-        this.manager.addEvent(this, 'msmp', 'info', `${playerName(op?.player)} is no longer an operator`);
+        const op = notificationParam<{ player?: unknown } | null>(params, 'player');
+        this.manager.addEvent(this, 'msmp', 'info', `${playerName(toPlayer(op?.player))} is no longer an operator`);
         break;
       }
       case 'allowlist/added':
@@ -253,24 +316,27 @@ class ServerConnection {
         this.manager.addEvent(this, 'msmp', 'info', `${playerName(player())} removed from the allowlist`);
         break;
       case 'bans/added': {
-        const ban = notificationParam<{ player?: Player; reason?: string }>(params, 'player');
-        this.manager.addEvent(this, 'msmp', 'warn', `${playerName(ban?.player)} was banned${ban?.reason ? `: ${ban.reason}` : ''}`);
+        const ban = notificationParam<{ player?: unknown; reason?: unknown } | null>(params, 'player');
+        const reason = typeof ban?.reason === 'string' && ban.reason ? `: ${ban.reason}` : '';
+        this.manager.addEvent(this, 'msmp', 'warn', `${playerName(toPlayer(ban?.player))} was banned${reason}`);
         break;
       }
       case 'bans/removed':
         this.manager.addEvent(this, 'msmp', 'info', `${playerName(player())} was unbanned`);
         break;
       case 'ip_bans/added': {
-        const ban = notificationParam<{ ip?: string }>(params, 'player');
-        this.manager.addEvent(this, 'msmp', 'warn', `IP ${ban?.ip ?? ''} was banned`);
+        const ban = notificationParam<{ ip?: unknown } | null>(params, 'player');
+        this.manager.addEvent(this, 'msmp', 'warn', `IP ${typeof ban?.ip === 'string' ? ban.ip : '?'} was banned`);
         break;
       }
       case 'ip_bans/removed':
-        this.manager.addEvent(this, 'msmp', 'info', `IP ${String(notificationParam<string>(params, 'player') ?? '')} was unbanned`);
+        const ip = notificationParam<unknown>(params, 'player');
+        this.manager.addEvent(this, 'msmp', 'info', `IP ${typeof ip === 'string' ? ip : '?'} was unbanned`);
         break;
       case 'gamerules/updated': {
-        const rule = notificationParam<{ key?: string; value?: unknown }>(params, 'gamerule');
-        this.manager.addEvent(this, 'msmp', 'info', `Game rule ${rule?.key ?? '?'} set to ${String(rule?.value)}`);
+        const rule = notificationParam<{ key?: unknown; value?: unknown } | null>(params, 'gamerule');
+        if (typeof rule?.key !== 'string') throw new MalformedMessage('invalid game rule');
+        this.manager.addEvent(this, 'msmp', 'info', `Game rule ${rule.key} set to ${String(rule.value)}`);
         break;
       }
       case 'server/saving':

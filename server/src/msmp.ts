@@ -33,7 +33,8 @@ interface Pending {
 export const NOTIFICATION_PREFIX = 'minecraft:notification/';
 
 /**
- * Events: 'notification' (name without prefix, params), 'close' (reason).
+ * Events: 'notification' (name without prefix, params), 'close' (reason),
+ * 'protocol_error' (an error thrown while handling a message from the server).
  */
 export class MsmpClient extends EventEmitter {
   private ws: WebSocket | null = null;
@@ -69,7 +70,13 @@ export class MsmpClient extends EventEmitter {
         opened = true;
         resolve();
       });
-      ws.on('message', (data) => this.handleMessage(data.toString()));
+      ws.on('message', (data) => {
+        try {
+          this.handleMessage(data.toString());
+        } catch (err) {
+          this.emit('protocol_error', err);
+        }
+      });
       ws.on('error', (err) => {
         if (!opened) reject(classifyConnectError(err));
       });
@@ -130,7 +137,12 @@ export class MsmpClient extends EventEmitter {
       const m = msg as { id?: unknown; method?: unknown; params?: unknown; result?: unknown; error?: unknown };
       if (typeof m.method === 'string' && m.id === undefined) {
         const name = m.method.startsWith(NOTIFICATION_PREFIX) ? m.method.slice(NOTIFICATION_PREFIX.length) : m.method;
-        this.emit('notification', name, m.params);
+        try {
+          this.emit('notification', name, m.params);
+        } catch (err) {
+          // One failing listener must not drop the rest of a batch.
+          this.emit('protocol_error', err);
+        }
         continue;
       }
       if (typeof m.id !== 'number') continue;
