@@ -17,7 +17,7 @@
     "@fastify/cookie": "^11.1.6",
     "@fastify/static": "^11.0.0",
     "fastify": "^5.12.10",
-    "ws": "^8.23.3"
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
